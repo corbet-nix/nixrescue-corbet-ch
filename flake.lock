@@ -3,17 +3,17 @@
     "cscroll": {
       "flake": false,
       "locked": {
+        "allRefs": true,
         "lastModified": 1789832999,
         "narHash": "sha256-4gwDokalPQ82VGJFT/LvALL7R56RZ/RPU+wKxCgD4BI=",
-        "owner": "corbet-foss",
-        "repo": "cscroll",
         "rev": "4e07362f864d6f7ffc8edaf653f7dce5fcf1cfb8",
-        "type": "github"
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-foss/cscroll.git"
       },
       "original": {
-        "owner": "corbet-foss",
-        "repo": "cscroll",
-        "type": "github"
+        "allRefs": true,
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-foss/cscroll.git"
       }
     },
     "flake-compat": {
@@ -151,17 +151,17 @@
         ]
       },
       "locked": {
+        "allRefs": true,
         "lastModified": 1790013807,
         "narHash": "sha256-xqF9lCSCjKZF0pCtikJSumVS2qvpQiweTQepK4oWAEE=",
-        "owner": "corbet-nix",
-        "repo": "nixboot-corbet-ch",
         "rev": "1d731a92bbdc938af614f570d53d0e3225650f06",
-        "type": "github"
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixboot-corbet-ch.git"
       },
       "original": {
-        "owner": "corbet-nix",
-        "repo": "nixboot-corbet-ch",
-        "type": "github"
+        "allRefs": true,
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixboot-corbet-ch.git"
       }
     },
     "nixfs": {
@@ -172,17 +172,17 @@
         "system-manager": "system-manager"
       },
       "locked": {
+        "allRefs": true,
         "lastModified": 1790013799,
         "narHash": "sha256-dSBQ33DaksB12M7SbfI01sw1BfvCWgNygFkmfsPGtO4=",
-        "owner": "corbet-nix",
-        "repo": "nixfs-corbet-ch",
         "rev": "b47686d27800cca5905bad58d8e42bdcd745ea2f",
-        "type": "github"
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixfs-corbet-ch.git"
       },
       "original": {
-        "owner": "corbet-nix",
-        "repo": "nixfs-corbet-ch",
-        "type": "github"
+        "allRefs": true,
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixfs-corbet-ch.git"
       }
     },
     "nixhost": {
@@ -194,17 +194,17 @@
         "system-manager": "system-manager_2"
       },
       "locked": {
+        "allRefs": true,
         "lastModified": 1785465092,
         "narHash": "sha256-p4X1w2Ru1xXAkgxdAfX+Hde879o86rjG/sD0rXprAmM=",
-        "owner": "corbet-nix",
-        "repo": "nixhost-corbet-ch",
         "rev": "50be92e4fd8367e76033aed1189b80e3683ba77a",
-        "type": "github"
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixhost-corbet-ch.git"
       },
       "original": {
-        "owner": "corbet-nix",
-        "repo": "nixhost-corbet-ch",
-        "type": "github"
+        "allRefs": true,
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixhost-corbet-ch.git"
       }
     },
     "nixpkgs": {
@@ -233,17 +233,17 @@
         "scroll-flake": "scroll-flake"
       },
       "locked": {
+        "allRefs": true,
         "lastModified": 1790057824,
         "narHash": "sha256-gLbjjXFeXtw5KVMHQigbfj/7ZAFR9WQjMidncqXbL98=",
-        "owner": "corbet-nix",
-        "repo": "nixscroll-corbet-ch",
         "rev": "3ec8dbb1f0ed7f3cdd2bde82aae549d29db7e704",
-        "type": "github"
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixscroll-corbet-ch.git"
       },
       "original": {
-        "owner": "corbet-nix",
-        "repo": "nixscroll-corbet-ch",
-        "type": "github"
+        "allRefs": true,
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixscroll-corbet-ch.git"
       }
     },
     "pre-commit-hooks-nix": {
