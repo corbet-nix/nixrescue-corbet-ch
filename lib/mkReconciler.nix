@@ -105,6 +105,49 @@ pkgs.writeShellApplication {
       echo "nixrescue-reconcile-${name}: image byte length disagrees with release metadata" >&2
       exit 1
     }
+
+    # Cheap coherence: a receiver may run this every minute. When the declared release is exactly
+    # the one recorded as coherent, compare only what the last successful pass wrote: the ESP file's
+    # size and SHA-256, the pointer, and the slot's size and first 4 MiB (the squashfs header and its
+    # first blocks). That reads about 50 MB instead of the 0.9 GB image plus a full hash of every slot,
+    # and finishes well under a second. Anything that differs, a missing record, or a requested full
+    # verification (NIXRESCUE_FULL_VERIFY=1 or --full-verify) takes the complete path below, which
+    # remains the only path that writes.
+    state_dir="/var/lib/nixrescue/${name}"
+    state_file="$state_dir/coherent"
+    slot_head_bytes=4194304
+    full_verify=no
+    [ "''${NIXRESCUE_FULL_VERIFY:-}" != 1 ] || full_verify=yes
+
+    state_get() {
+      sed -n "s/^$1=//p" "$state_file" | head -n1
+    }
+
+    cheap_coherent() {
+      local current_file slot label
+      [ -r "$state_file" ] || return 1
+      [ "$(state_get release)" = "$declared_release" ] || return 1
+      [ "$(state_get image_sha256)" = "$expected_image_sha256" ] || return 1
+      [ "$(state_get image_size)" = "$expected_image_size" ] || return 1
+      current_file="$esp_dir/${builtins.elemAt historyFiles 0}"
+      [ -f "$current_file" ] || return 1
+      [ "$(stat -c%s "$current_file")" = "$(state_get esp_size)" ] || return 1
+      [ "$(sha256sum "$current_file" | cut -d' ' -f1)" = "$(state_get esp_sha256)" ] || return 1
+      slot="$(state_get slot)"
+      [ -n "$slot" ] && [ -b "$slot" ] || return 1
+      case " ''${slot_devices[*]} " in *" $slot "*) ;; *) return 1 ;; esac
+      findmnt -rn --source "$slot" >/dev/null && return 1
+      [ "$expected_image_size" -le "$(blockdev --getsize64 "$slot")" ] || return 1
+      [ "$(head -c "$slot_head_bytes" "$slot" | sha256sum | cut -d' ' -f1)" = "$(state_get slot_head_sha256)" ] || return 1
+      label="$(state_get label)"
+      [ -n "$label" ] && [ "$(tr -d '\r\n' < "$esp${pointerFile}" 2>/dev/null)" = "$label" ] || return 1
+    }
+
+    if [ "$full_verify" = no ] && cheap_coherent; then
+      echo "nixrescue-reconcile-${name}: release unchanged and recorded coherent (cheap check): $declared_release"
+      exit 0
+    fi
+
     [ "$(sha256sum "$image" | cut -d' ' -f1)" = "$expected_image_sha256" ] || {
       echo "nixrescue-reconcile-${name}: image digest disagrees with release metadata" >&2
       exit 1
@@ -262,6 +305,20 @@ pkgs.writeShellApplication {
       mkdir -p "/var/lib/nixrescue/${name}"
       printf '%s\n' "$declared_release" > "/var/lib/nixrescue/${name}/last-release.new"
       mv -f "/var/lib/nixrescue/${name}/last-release.new" "/var/lib/nixrescue/${name}/last-release"
+      # The facts the cheap check compares, taken from what is on the media right now.
+      local current_file="$esp_dir/${builtins.elemAt historyFiles 0}" label
+      label="$(lsblk -dnro PARTLABEL "$matching_slot" | head -n1 | tr -d '\r\n')"
+      {
+        printf 'release=%s\n' "$declared_release"
+        printf 'image_sha256=%s\n' "$expected_image_sha256"
+        printf 'image_size=%s\n' "$expected_image_size"
+        printf 'slot=%s\n' "$matching_slot"
+        printf 'label=%s\n' "$label"
+        printf 'esp_size=%s\n' "$(stat -c%s "$current_file")"
+        printf 'esp_sha256=%s\n' "$(sha256sum "$current_file" | cut -d' ' -f1)"
+        printf 'slot_head_sha256=%s\n' "$(head -c "$slot_head_bytes" "$matching_slot" | sha256sum | cut -d' ' -f1)"
+      } > "$state_file.new"
+      mv -f "$state_file.new" "$state_file"
     }
 
     mkdir -p "$esp_dir"

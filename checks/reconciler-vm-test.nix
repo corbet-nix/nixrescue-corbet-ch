@@ -167,6 +167,20 @@ pkgs.testers.nixosTest {
         after = machine.succeed("sha256sum /mnt/nixrescue-test-esp/EFI/Linux/nixrescue-test.efi")
         assert before == after
 
+    with subtest("an unchanged release is verified cheaply and a changed medium is not trusted"):
+        machine.succeed("test -r /var/lib/nixrescue/vm-test/coherent")
+        out = machine.succeed("${lib.getExe reconciler} ${newRelease} 2>&1")
+        assert "cheap check" in out, out
+        # Corrupting the first block of the recorded slot, or the ESP file, forces the full path.
+        machine.succeed("printf X | dd of=/dev/disk/by-partlabel/nixrescue-test-c bs=1 seek=40 conv=notrunc,fsync")
+        out = machine.succeed("${lib.getExe reconciler} ${newRelease} 2>&1")
+        assert "cheap check" not in out, out
+        # An explicit full verification never takes the shortcut.
+        out = machine.succeed("NIXRESCUE_FULL_VERIFY=1 ${lib.getExe reconciler} ${newRelease} 2>&1")
+        assert "cheap check" not in out, out
+        out = machine.succeed("${lib.getExe reconciler} ${newRelease} 2>&1")
+        assert "cheap check" in out, out
+
     with subtest("create an independent ESP plus the one permitted raw rescue slot"):
         machine.succeed("""
           set -euo pipefail
