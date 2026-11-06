@@ -50,7 +50,7 @@
 # GPT PARTLABELs, and proves that a structurally-valid squashfs containing the wrong toplevel is
 # rejected rather than selected.
 #
-{ config, lib, pkgs, utils, ... }:
+{ config, lib, pkgs, utils, options, ... }:
 
 let
   cfg = config.nixrescue.store;
@@ -123,10 +123,13 @@ in
   # overlay. Rescue needs the tmpfs upper layer for repairs and temporary substitutions.
   boot.nixStoreMountOpts = [ ];
 
-  # This option's own upstream default, at the revision this repo pins -- stated explicitly
-  # because every service and mount below depends on it, not to restate a default for its own
-  # sake.
-  boot.initrd.systemd.enable = true;
+  # Every service and mount below depends on the systemd initrd, so it is selected explicitly
+  # while the option exists. nixpkgs REMOVED `boot.initrd.systemd.enable` (the scripted initrd is
+  # gone, the systemd initrd is the only one): a definition of a removed option is an assertion
+  # failure, and reading its value would force the throwing `apply`. `options` never depends on
+  # `config`, and `visible` is a plain bool, so this cannot recurse. On a nixpkgs without the
+  # option the definition is simply dropped, which is exactly what the removal means.
+  boot.initrd.systemd.enable = lib.mkIf (options.boot.initrd.systemd.enable.visible or true) true;
 
   boot.initrd.availableKernelModules = [
     "squashfs"
