@@ -34,7 +34,7 @@
     # -- only the EXAMPLE does, same as nixfs/nixboot above.
     nixscroll.url = "git+https://git.corbet.ch/corbet-nix/nixscroll-corbet-ch.git";
     nixscroll.inputs.nixhost.url = "git+https://git.corbet.ch/corbet-nix/nixhost-corbet-ch.git";
-    nixscroll.inputs.cscroll.url = "git+https://git.corbet.ch/corbet-foss/cscroll.git";
+    nixscroll.inputs.cscroll.url = "git+https://git.corbet.ch/corbet-foss/cscroll.git?ref=main";
     nixscroll.inputs.nixpkgs.follows = "nixpkgs";
 
     # NOT an input: nixdesktop. The three-layer model this family's other desktop consumers use

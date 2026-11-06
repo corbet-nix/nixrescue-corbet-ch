@@ -3,13 +3,16 @@
     "cscroll": {
       "flake": false,
       "locked": {
-        "lastModified": 1789832999,
-        "narHash": "sha256-4gwDokalPQ82VGJFT/LvALL7R56RZ/RPU+wKxCgD4BI=",
-        "rev": "4b9d9f41a1a12eb77fd541b03173b62e9fcc343d",
+        "lastModified": 1791296744,
+        "narHash": "sha256-dAQnZdgCz6yG2UzvXVY2PAcTb2GWyTkLoSwLsDgeZ3s=",
+        "ref": "main",
+        "rev": "34a615c8a8221c1388d5a298c766f6c3d9a26639",
+        "revCount": 8674,
         "type": "git",
         "url": "https://git.corbet.ch/corbet-foss/cscroll.git"
       },
       "original": {
+        "ref": "main",
         "type": "git",
         "url": "https://git.corbet.ch/corbet-foss/cscroll.git"
       }
