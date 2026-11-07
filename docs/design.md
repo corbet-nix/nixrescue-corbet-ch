@@ -62,6 +62,15 @@ off the block device. Equal slot size across every target medium is what
 lets one image be one artifact with one size budget; per-device identity
 belongs in the vault, not in the rescue image itself.
 
+At boot the resolver authenticates a slot's raw bytes against the digest and
+byte length embedded in the UKI, then copies exactly those bytes into a tmpfs
+file under the initrd's `/run`, re-hashes the copy, and loop-mounts the copy
+as the lower store (`modules/overlay-store.nix`). The mounted object is
+therefore the object whose digest was verified, and the boot medium is never
+read again — the stick can be pulled. Only when MemAvailable cannot cover 2x
+the image does the slot itself stay the lower store, and the resolver logs
+which of the two it used.
+
 The slot count is a device-class fact. On a three-slot medium, current and previous remain
 protected while a new release lands in the third. On an explicit one-slot medium, the reconciler
 first completes and verifies the replacement UKI, then rewrites and reads back the sole squashfs,

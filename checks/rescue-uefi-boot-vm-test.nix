@@ -34,7 +34,9 @@
 #      silently ignored the pointer/fallback logic, would mount the WRONG
 #      device -- caught by `findmnt`, not by trusting a log line.
 #   3. hashes the signed byte range, then mounts it read-only -- no unauthenticated squashfs
-#      reaches the kernel parser and no loop device is involved.
+#      reaches the kernel parser. The authenticated bytes are then COPIED into a tmpfs file under
+#      the initrd's /run and re-hashed there, and THAT file is what the loop-mounted lower store
+#      reads (see modules/overlay-store.nix); the boot medium is not read again after the copy.
 #   4. overlays tmpfs over it                           -- a real overlayfs
 #      mount, proven writable (not just rendered).
 #   5. switch_root into a working system reaching multi-user.target, with
@@ -66,14 +68,13 @@
 # this project's own version reads a fixed file instead, since our cmdline
 # is baked into a UKI, not appended by qemu at direct-boot time).
 #
-# ONE DELIBERATE DEPARTURE FROM THE LITERAL iso-image.nix SNIPPET: no `loop`
-# kernel module, and squashfs is mounted straight off a raw partition/device
-# symlink, never a file. The ISO needs `-o loop` because its squashfs is a
-# FILE sitting inside an iso9660 filesystem. This project's own design
-# record (docs/design.md, "Medium layout") is explicit that a slot is "no
-# containing filesystem... mount -t squashfs reads it straight off the block
-# device" -- so dropping `loop` here is fidelity to nixrescue's OWN design,
-# not a shortcut against the ISO module's.
+# ONE DELIBERATE DEPARTURE FROM THE LITERAL iso-image.nix SNIPPET: the loop module IS loaded, but
+# not because a slot lives inside a containing filesystem -- a slot is still read as a raw
+# partition, exactly as the design record's "Medium layout" says. The loop device backs the
+# AUTHENTICATED RAM COPY: the resolver hashes the raw slot, copies those bytes into a tmpfs file
+# under /run, re-hashes the copy, and loop-mounts the copy. That is what takes the boot medium out
+# of the read path (the stick can be pulled) and what closes the gap between checking a medium and
+# using it.
 #
 # `lib.mkRelease` and this test intentionally use the same NixOS
 # `make-squashfs.nix` implementation. It keeps store paths flat at the image
@@ -235,7 +236,7 @@ pkgs.testers.nixosTest {
       # virtualisation.useSecureBoot already defaults to false, which is what
       # this test needs (the UKI above is unsigned) -- left at its default
       # rather than restated.
-      virtualisation.memorySize = 1024;
+      virtualisation.memorySize = 2048;
       virtualisation.cores = 2;
 
       # qemu-vm.nix's OWN register-nix-paths unit reads a `regInfo=` kernel
@@ -295,18 +296,54 @@ pkgs.testers.nixosTest {
               assert values["init"] == f"{toplevel}/init", release_info
 
           with subtest("the resolved slot is the one this scenario expects, not merely 'some' slot"):
-              # `findmnt --target` reports one line per stacked mount at that
-              # path (systemd's stage-2 unit remounting what the initrd
-              # already handed over across switch_root is a normal, harmless
-              # NixOS pattern here) -- the topmost (first) line is the
-              # authoritative, currently-active one.
+              # The resolver records the authenticated device, the mode it used and what the
+              # ro-store is mounted from. `findmnt --target` reports one line per stacked mount at
+              # that path (systemd's stage-2 unit remounting what the initrd already handed over
+              # across switch_root is a normal, harmless NixOS pattern here) -- the topmost (first)
+              # line is the authoritative, currently-active one.
+              info = dict(
+                  line.split("=", 1)
+                  for line in machine.succeed("cat /run/nixrescue-active-slot-info").strip().splitlines()
+              )
+              assert info["device"] == expected_slot_device, (
+                  f"expected the {expected_slot_device} slot to be authenticated, resolver recorded {info}"
+              )
+              assert info["mode"] == "RAM copy", (
+                  f"expected the authenticated image to be used through a RAM copy, resolver recorded {info}"
+              )
+              assert info["mounted"].startswith("/dev/loop"), info
+
               src = machine.succeed(
                   "findmnt -no SOURCE --target /nix/.ro-store"
               ).strip().splitlines()[0]
-              assert src == expected_slot_device, (
-                  f"expected /nix/.ro-store mounted from {expected_slot_device}, "
+              assert src == info["mounted"], (
+                  f"/nix/.ro-store must be mounted from the authenticated RAM copy {info['mounted']}, "
                   f"findmnt reported: {src}"
               )
+              backing = machine.succeed(f"losetup -n -O BACK-FILE {src}").strip()
+              # `losetup` prints the kernel's d_path for the backing file, relative to the mount
+              # the file was OPENED through -- the initrd's /run, whose mountpoint now lives under
+              # the detached old root. The rbind of that same tmpfs onto /sysroot/run is what the
+              # running system sees, and that is the copy the digest subtest below verifies.
+              assert backing.endswith("/nixrescue/image.squashfs"), (
+                  f"{src} must be backed by the RAM copy, losetup reports: {backing}"
+              )
+              machine.succeed("stat -c%s /run/nixrescue/image.squashfs")
+
+          with subtest("the bytes on the RAM copy still carry the signed digest, and the resolver said so"):
+              release_info = dict(
+                  line.split("=", 1)
+                  for line in machine.succeed("nixrescue-release-info").strip().splitlines()
+              )
+              got = machine.succeed(
+                  f"head -c {release_info['image-size']} /run/nixrescue/image.squashfs | sha256sum"
+              ).split()[0]
+              assert got == release_info["image-sha256"], (
+                  f"RAM copy digest {got} does not match the UKI's {release_info['image-sha256']}"
+              )
+              # The decision log is on /run, so it survived switch_root with the copy it describes.
+              log_text = machine.succeed("cat /run/nixrescue-resolve.log")
+              assert f"using a RAM copy of {expected_slot_device} " in log_text, log_text
 
           with subtest("the lower store is genuinely read-only, not just labelled so"):
               machine.fail("touch /nix/.ro-store/nixrescue-ro-probe")

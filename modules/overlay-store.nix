@@ -7,9 +7,10 @@
 # + overlay `/nix/store` shape and the same `nix-path-registration`-driven database load
 # `nixos/modules/installer/cd-dvd/iso-image.nix` and `nixos/lib/make-squashfs.nix` already use, and
 # the exact shape `../../checks/rescue-uefi-boot-vm-test.nix` already proves boots end to end under
-# real OVMF UEFI firmware (see that file's own header for the full provenance and for the one
-# deliberate departure from the ISO's literal snippet: no `loop` device, because a slot here is a
-# raw partition, not a file inside an iso9660 filesystem).
+# real OVMF UEFI firmware (see that file's own header for the full provenance). One deliberate
+# departure from the ISO's literal snippet: the slot is authenticated as a raw partition first, and
+# the authenticated bytes are then COPIED into a tmpfs file under /run and loop-mounted from there
+# (see the resolver's own RAM-copy comment), so the mount never reads the boot medium again.
 #
 # GENERALISED HERE from that test's single hand-built two-slot disk to any medium carrying one or
 # more declared raw rescue partitions, plus an ESP carrying an optional
@@ -100,6 +101,16 @@ in
       description = "Absolute path, within espDevice, of the optional preferred PARTLABEL.";
     };
 
+    slotSearchSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 120;
+      description = ''
+        How long the initrd keeps probing for a slot whose raw image matches the UKI's signed
+        digest, re-scanning every two seconds. Generous on purpose: a rescue booted from a slow
+        USB medium must not give up because a faster, older rescue slot was found first.
+      '';
+    };
+
     deviceWaitSeconds = lib.mkOption {
       type = lib.types.ints.unsigned;
       default = 30;
@@ -133,13 +144,15 @@ in
 
   boot.initrd.availableKernelModules = [
     "squashfs"
+    "loop"
     "vfat"
     "nls_cp437"
     "nls_iso8859_1"
   ];
   # These are used by the resolver itself, so "available" is insufficient: load them before its
-  # mount probes. No "loop" -- a slot is a raw partition, never a file (see this file's header).
-  boot.initrd.kernelModules = [ "overlay" "squashfs" "vfat" ];
+  # mount probes. "loop" is required because the authenticated image is used through a tmpfs copy
+  # (see the resolver's RAM-copy comment), not through the raw partition.
+  boot.initrd.kernelModules = [ "overlay" "squashfs" "loop" "vfat" ];
 
   # ── slot resolution: postDeviceCommands' systemd-stage-1 replacement ────────────────────────
   #
@@ -165,15 +178,28 @@ in
     };
     # `sleep` is load-bearing for the bounded kernel-device discovery wait and is not guaranteed
     # by the minimal initrd PATH, so make the coreutils dependency explicit.
-    path = [ pkgs.coreutils pkgs.util-linux ];
+    path = [ pkgs.coreutils pkgs.util-linux pkgs.gnused ];
     # The ESP is taken from `espDevice` exactly as declared and is never searched for by label:
     # a `/dev/disk/by-label/NIXRESCUE` lookup would only re-introduce the very udev dependency the
     # PARTLABEL resolution below exists to be rid of. `blkid` and `lsblk` ARE used below, but only
     # to read a partition's own GPT name off devices this configuration already names -- and both
     # ship inside the util-linux already listed above, so the image gains nothing to carry.
     script = ''
-      echo "nixrescue: resolving which cold-mode slot to boot from"
       mkdir -p /mnt-esp /mnt-slot-probe
+
+      # Every rejected candidate is recorded with its reason, so a boot that finds nothing can SAY
+      # what it saw instead of leaving the operator with a bare FATAL line. The same file, plus the
+      # decision log below, outlive switch_root under /run, where a human with the machine in front
+      # of them (or an SSH session) can read what the initrd actually decided.
+      rejections=/run/nixrescue-slot-rejections
+      logFile=/run/nixrescue-resolve.log
+      : > "$rejections"
+      : > "$logFile"
+      log() {
+        printf 'nixrescue: %s\n' "$*" >> "$logFile"
+        printf 'nixrescue: %s\n' "$*" >&2
+      }
+      log "resolving which cold-mode slot to boot from"
 
       # This unit is intentionally not Requires=-bound to every possible slot: missing slots are
       # legal, and one generic image lists singular plus A/B/C shapes. Kernel discovery can still
@@ -206,30 +232,30 @@ in
       case "$init_path" in
         /nix/store/*/init) ;;
         *)
-          echo "nixrescue: FATAL: UKI command line has no safe /nix/store/.../init path" >&2
+          log "FATAL: UKI command line has no safe /nix/store/.../init path"
           exit 1
           ;;
       esac
       case "$init_path" in
         *".."*)
-          echo "nixrescue: FATAL: refusing unsafe init path: $init_path" >&2
+          log "FATAL: refusing unsafe init path: $init_path"
           exit 1
           ;;
       esac
       relative_init="''${init_path#/nix/store/}"
       case "$image_sha256" in
         *[!0-9a-f]*|"")
-          echo "nixrescue: FATAL: UKI command line has no safe lowercase SHA-256 image digest" >&2
+          log "FATAL: UKI command line has no safe lowercase SHA-256 image digest"
           exit 1
           ;;
       esac
       [ "''${#image_sha256}" -eq 64 ] || {
-        echo "nixrescue: FATAL: UKI image digest is not 64 hexadecimal characters" >&2
+        log "FATAL: UKI image digest is not 64 hexadecimal characters"
         exit 1
       }
       case "$image_size" in
         *[!0-9]*|""|0)
-          echo "nixrescue: FATAL: UKI command line has no safe positive image size" >&2
+          log "FATAL: UKI command line has no safe positive image size"
           exit 1
           ;;
       esac
@@ -242,28 +268,129 @@ in
         fi
         umount /mnt-esp 2>/dev/null || true
       else
-        echo "nixrescue: no declared ESP found (or it would not mount) -- probing slots in order" >&2
+        log "no declared ESP found (or it would not mount) -- probing slots in order"
       fi
       ''}
+
+      # --- the authenticated image is used through a RAM copy -----------------------------------
+      #
+      # The bytes that are mounted are not the bytes that were just authenticated on the medium:
+      # the verified image is COPIED into a tmpfs file under the initrd's /run and re-hashed
+      # there, so the digest check covers the object the kernel actually parses. That closes the
+      # gap between checking and using the medium (a stick can be yanked or lie differently on a
+      # second read) and it takes the boot medium out of the path entirely: the stick may be
+      # pulled once the copy is in place. nixpkgs' systemd initrd rbinds the initrd's /run onto
+      # /sysroot/run before switch_root (`nixos/modules/system/boot/systemd/initrd.nix`, the
+      # /sysroot/run mount), so the file and the loop device attached to it survive the handoff.
+      #
+      # The fallback is a memory limit, nothing else: when MemAvailable cannot cover 2x the image
+      # (the copy itself plus the page cache and overlay headroom a repair session needs), the
+      # slot stays the lower store and the medium has to stay in. Which one was used is logged.
+      ramImage=/run/nixrescue/image.squashfs
+      ramLoop=""
+
+      memAvailableKb() {
+        sed -n 's/^MemAvailable:[[:space:]]*\([0-9]*\).*/\1/p' /proc/meminfo
+      }
+      releaseRamCopy() {
+        if [ -n "$ramLoop" ]; then
+          losetup -d "$ramLoop" 2>/dev/null || true
+          ramLoop=""
+        fi
+        rm -f "$ramImage"
+      }
 
       # Never ask the kernel's squashfs parser to touch unauthenticated rescue bytes. An attacker
       # can manufacture the signed UKI's expected store pathname inside an arbitrary filesystem;
       # only the digest embedded in that signed UKI authenticates the external image.
+      #
+      # $1 is the REAL block device. On success `chosen` names what the ro-store must mount: the
+      # loop device over the authenticated RAM copy, or $1 itself when RAM is too small.
       trySlot() {
-        [ -b "$1" ] || return 1
-        device_size=$(blockdev --getsize64 "$1") || return 1
-        [ "$image_size" -le "$device_size" ] || return 1
-        actual_sha256=$(head -c "$image_size" "$1" | sha256sum | cut -d' ' -f1) || return 1
-        if [ "$actual_sha256" != "$image_sha256" ]; then
-          echo "nixrescue: rejecting $1: raw image digest does not match the signed UKI" >&2
+        slot_reason=""
+        [ -b "$1" ] || { slot_reason="not a block device"; return 1; }
+        device_size=$(blockdev --getsize64 "$1") || { slot_reason="its size cannot be read"; return 1; }
+        if [ "$image_size" -gt "$device_size" ]; then
+          slot_reason="smaller ($device_size bytes) than the signed image ($image_size bytes)"
           return 1
         fi
-        mount -t squashfs -o ro "$1" /mnt-slot-probe || return 1
-        if [ ! -e "/mnt-slot-probe/$relative_init" ] || [ ! -r /mnt-slot-probe/nix-path-registration ]; then
+        actual_sha256=$(head -c "$image_size" "$1" | sha256sum | cut -d' ' -f1) || { slot_reason="its raw bytes cannot be read"; return 1; }
+        if [ "$actual_sha256" != "$image_sha256" ]; then
+          slot_reason="raw image digest $actual_sha256 does not match the signed UKI"
+          log "rejecting $1: $slot_reason"
+          return 1
+        fi
+
+        available_kb=$(memAvailableKb)
+        needed_kb=$(( (image_size * 2 + 1023) / 1024 ))
+        image_kb=$(( (image_size + 1023) / 1024 ))
+        use="$1"
+        mode="slot"
+        ram_note="no RAM copy: ''${available_kb:-unknown} kB available, $needed_kb kB needed"
+        if [ -n "$available_kb" ] && [ "$available_kb" -ge "$needed_kb" ]; then
+          # The initrd's /run is a tmpfs whose size systemd derives from RAM, which on a modest
+          # machine is smaller than a rescue image. Raise the ceiling before writing: tmpfs
+          # allocates lazily, and the 2x MemAvailable test above is what guarantees the pages
+          # exist. The file must live on THIS tmpfs, with no nested mount of its own -- nixpkgs
+          # rbinds the initrd /run onto /sysroot/run before switch_root, and only the mounts that
+          # exist at that moment travel with it.
+          mount -o "remount,size=$(( (needed_kb + 1023) / 1024 ))M" /run 2>/dev/null || true
+          run_avail_kb=$(df -k --output=avail /run 2>/dev/null | tail -n1 | tr -d ' ')
+          if [ -n "$run_avail_kb" ] && [ "$run_avail_kb" -lt "$image_kb" ]; then
+            ram_note="/run holds only $run_avail_kb kB free, the copy needs $image_kb kB"
+          else
+            mkdir -p /run/nixrescue
+            rm -f "$ramImage"
+            if head -c "$image_size" "$1" > "$ramImage"; then
+              ram_sha256=$(sha256sum "$ramImage" | cut -d' ' -f1)
+              if [ "$ram_sha256" != "$image_sha256" ]; then
+                # The medium hashed correctly a moment ago, so the copy is what differs. Never
+                # mount it, and do not fall back to the medium for bytes that could not be
+                # reproduced.
+                slot_reason="the RAM copy does not reproduce the signed digest"
+                rm -f "$ramImage"
+                return 1
+              fi
+              if ramLoop=$(losetup --find --show --read-only "$ramImage" 2>/dev/null); then
+                use="$ramLoop"
+                mode="RAM copy"
+                ram_note="$available_kb kB available, $needed_kb kB needed"
+              else
+                ramLoop=""
+                rm -f "$ramImage"
+                ram_note="the copy could not be attached to a loop device"
+              fi
+            else
+              rm -f "$ramImage"
+              ram_note="the copy into /run failed (no space)"
+            fi
+          fi
+        fi
+
+        if ! mount -t squashfs -o ro "$use" /mnt-slot-probe; then
+          slot_reason="the authenticated bytes do not mount as squashfs"
           umount /mnt-slot-probe 2>/dev/null || true
+          releaseRamCopy
+          return 1
+        fi
+        if [ ! -e "/mnt-slot-probe/$relative_init" ] || [ ! -r /mnt-slot-probe/nix-path-registration ]; then
+          slot_reason="it carries no $relative_init or no nix-path-registration"
+          umount /mnt-slot-probe 2>/dev/null || true
+          releaseRamCopy
           return 1
         fi
         umount /mnt-slot-probe 2>/dev/null || true
+
+        if [ "$mode" = "RAM copy" ]; then
+          log "using a RAM copy of $1 at $ramImage (loop $ramLoop, $ram_note); the boot medium is no longer needed"
+        else
+          log "using the slot in place at $1 ($ram_note); the medium must stay in"
+        fi
+        # A stable, machine-readable record of WHICH byte source was authenticated and HOW it is
+        # used -- the boot chain tests and the operator both read this instead of trusting a log
+        # line, and it lives under /run so it survives switch_root with the copy it describes.
+        printf 'device=%s\nmode=%s\nmounted=%s\n' "$1" "$mode" "$use" > /run/nixrescue-active-slot-info
+        chosen="$use"
         return 0
       }
 
@@ -333,40 +460,81 @@ in
       if [ -n "$pointer" ]; then
         case "$pointer" in
           *[!A-Za-z0-9._-]*|"")
-            echo "nixrescue: ignoring invalid preferred PARTLABEL '$pointer'" >&2
+            log "ignoring invalid preferred PARTLABEL '$pointer'"
             ;;
           *)
             candidate=$(resolvePreferredSlot "$pointer") || candidate=""
-            if [ -n "$candidate" ] && trySlot "$candidate"; then
-              chosen="$candidate"
-              echo "nixrescue: preference names compatible slot '$pointer' at $candidate -- honoured"
+            if [ -n "$candidate" ] && trySlot "$(readlink -f "$candidate")"; then
+              log "preference names compatible slot '$pointer' at $candidate -- honoured"
             else
-              echo "nixrescue: preference '$pointer' is absent or incompatible with $init_path -- probing" >&2
+              log "preference '$pointer' is absent or incompatible with $init_path -- probing"
             fi
             ;;
         esac
       fi
 
-      if [ -z "$chosen" ]; then
-        for candidate in ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.slotDevices}; do
-          [ -e "$candidate" ] || continue
-          if trySlot "$candidate"; then
-            chosen="$candidate"
-            echo "nixrescue: probing found a slot compatible with $init_path at $candidate"
+      # Probe until a slot whose RAW DIGEST matches appears, not merely until some slot-shaped
+      # name exists. On real hardware the medium we booted from is often the slowest device (a USB
+      # stick enumerates seconds after an internal NVMe), and the machine may carry other rescue
+      # slots with the same PARTLABEL from an older release (the Elitebook's internal `nixrescue`,
+      # srv's `nixrescue-a/b/c`); a by-partlabel symlink then names only ONE of the duplicates,
+      # possibly the wrong one. So every partition whose GPT name (read from the kernel's own
+      # uevent, no udev involved) is a rescue slot name is a candidate -- and those come FIRST,
+      # because they are the kernel's own device-level facts and they exist even while udev's
+      # /dev/disk/by-partlabel links do not yet. The declared slotDevices follow as extras (a
+      # consumer may point at a device whose GPT name is not a rescue name). Each is tried once per
+      # (device, size) until the deadline. The digest check in trySlot stays the only thing that
+      # authenticates a slot.
+      rescueParts() {
+        for ev in /sys/class/block/*/uevent; do
+          name=$(sed -n 's/^PARTNAME=//p' "$ev" 2>/dev/null)
+          case "$name" in
+            nixrescue|nixrescue-[a-z]) ;;
+            *) continue ;;
+          esac
+          dev=$(sed -n 's/^DEVNAME=//p' "$ev" 2>/dev/null)
+          [ -n "$dev" ] && printf '/dev/%s\n' "$dev"
+        done
+      }
+      rejected=" "
+      deadline=$(( $(date +%s) + ${toString cfg.slotSearchSeconds} ))
+      while [ -z "$chosen" ]; do
+        for candidate in $(rescueParts) ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.slotDevices}; do
+          [ -b "$candidate" ] || continue
+          real=$(readlink -f "$candidate")
+          size=$(blockdev --getsize64 "$real" 2>/dev/null)
+          key="$real:$size"
+          case "$rejected" in *" $key "*) continue ;; esac
+          if trySlot "$real"; then
+            log "probing found a slot compatible with $init_path at $real ($candidate)"
             break
           fi
+          rejected="$rejected$key "
+          printf '%s (%s bytes, label %s): %s\n' "$real" "''${size:-?}" "$(partlabelOf "$real" || true)" "$slot_reason" >> "$rejections"
         done
-      fi
+        [ -n "$chosen" ] && break
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+          break
+        fi
+        sleep 2
+      done
 
       if [ -z "$chosen" ]; then
-        echo "nixrescue: FATAL: no slot matches the UKI's signed image digest and init path $init_path" >&2
+        log "FATAL: no slot matches the UKI's signed image digest and init path $init_path"
+        log "every candidate probed for ${toString cfg.slotSearchSeconds}s:"
+        if [ -s "$rejections" ]; then
+          sed 's/^/nixrescue:   /' "$rejections" >&2
+          sed 's/^/nixrescue:   /' "$rejections" >> "$logFile"
+        else
+          log "  no partition named nixrescue or nixrescue-[a-z] was found at all"
+        fi
         exit 1
       else
         # Keep the selector outside /dev. systemd treats any mount What= below /dev as a device
         # unit and waits for a udev event; a resolver-created symlink has no such event and would
         # deadlock for the default device timeout even though its target already exists.
         ln -sf "$chosen" /run/nixrescue-active-slot
-        echo "nixrescue: active slot -> $chosen"
+        log "active slot -> $chosen"
       fi
     '';
   };
