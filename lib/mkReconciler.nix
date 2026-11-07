@@ -1018,6 +1018,17 @@ let
         exit 1
       }
 
+      # ONE VM at a time. The path unit and the receiver's own `maintain` both start this
+      # tool for the same pending write; without this lock two QEMU boots run, and the one
+      # that then waits on the state lock while the other reconciles a 660 MB USB slot can
+      # time out and fail the whole receiver for a successful test. The loser defers: the
+      # winner records the result and publishes, and the next trigger sees no pending file.
+      exec 8>"$state_dir/vm.lock"
+      if ! flock -n 8; then
+        echo "nixrescue-selftest-vm-${name}: another VM boot test is already running; deferring to it"
+        exit 0
+      fi
+
       exec 9>"$state_dir/lock"
       flock -w 300 9
       tested=no
@@ -1075,8 +1086,12 @@ let
       exec 9>&-
 
       [ "$rc" = 0 ] || exit 1
-      # Publish now rather than waiting for the next receiver tick.
-      exec "$reconciler"
+      # Publish now rather than waiting for the next receiver tick. Arm the next natural
+      # reboot here too: this tool may be the path unit's instance (the receiver's maintain
+      # deferred to it), and an arm that ran before publication would have seen the old
+      # installed release and done nothing.
+      "$reconciler"
+      "${armTool}/bin/nixrescue-selftest-arm-${name}"
       ''}
     '';
   };
