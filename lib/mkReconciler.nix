@@ -30,6 +30,8 @@
 , historyKeep ? 3
 , signing ? { enable = false; dbKey = null; dbCert = null; }
 , selfTest ? null
+# The per-host state directory. Only tests override it; hosts keep the default.
+, stateDir ? null
 }:
 
 let
@@ -64,7 +66,7 @@ let
   escape = lib.escapeShellArg;
   slotDevicesBash = lib.concatMapStringsSep " " escape slots;
 
-  stateDirLiteral = "/var/lib/nixrescue/${name}";
+  stateDirLiteral = if stateDir != null then stateDir else "/var/lib/nixrescue/${name}";
 in
 assert lib.assertMsg (builtins.elem updateMode [ "atomic-slots" "in-place" ])
   "nixrescue.mkReconciler: updateMode must be either atomic-slots or in-place";
@@ -469,6 +471,13 @@ let
         if [ -r "$pending_file" ] \
           && [ "$(sed -n 's/^release=//p' "$pending_file" | head -n1)" = "$expected_image_sha256" ] \
           && [ "$(sed -n 's/^device=//p' "$pending_file" | head -n1)" = "$dev" ]; then
+          return 0
+        fi
+        # A test in progress holds vm.lock and has already CONSUMED pending-b (the vm tool renames
+        # it before it can exit on any path), so the marker alone no longer proves it was announced.
+        # Without this probe every receiver tick during a long VM boot would write the marker again
+        # and start a second, deferring instance.
+        if ! flock -n "$state_dir/vm.lock" true 2>/dev/null; then
           return 0
         fi
         {
@@ -1002,12 +1011,32 @@ let
       pending_file="$state_dir/pending-b"
       slot_devices=(${slotDevicesBash})
       reconciler=${escape "${reconciler}/bin/nixrescue-reconcile-${name}"}
+
+      # The host's path unit watches $pending_file with PathExists=, never the state directory:
+      # the receiver writes in that directory every minute (its lock file, the slot state, arm's
+      # temporary files), and a PathChanged watch there started this unit for every one of those
+      # writes while nothing was pending. The unit then exited at once, the next receiver tick
+      # fired it again, and on 2026-11-07 23:11-23:30 CET srv hit the service start limit and both
+      # units failed. PathExists re-triggers for as long as the path exists, so this tool must
+      # clear the condition before it can exit on ANY path, including an early one. The atomic
+      # rename is the claim: exactly one instance wins it; a loser exits 0 and the reconciler
+      # re-announces the write on its next tick.
       [ -r "$pending_file" ] || exit 0
+      claim="$state_dir/pending-b.running.$$"
+      mv -f "$pending_file" "$claim" 2>/dev/null || exit 0
+
+      work=""
+      cleanup() {
+        rm -f "$claim"
+        [ -z "$work" ] || rm -rf "$work"
+      }
+      trap cleanup EXIT
+
       ${lib.optionalString (stVm == null) ''
       exit 0
       ''}
       ${lib.optionalString (stVm != null) ''
-      pending_get() { sed -n "s/^$1=//p" "$pending_file" | head -n1; }
+      pending_get() { sed -n "s/^$1=//p" "$claim" | head -n1; }
       release="$(pending_get release)"
       size="$(pending_get size)"
       device="$(pending_get device)"
@@ -1039,13 +1068,11 @@ let
           fi
         done < "$slots_file"
       fi
-      [ "$tested" = yes ] || { rm -f "$pending_file"; exit 0; }
+      [ "$tested" = yes ] || exit 0
       flock -u 9
       exec 9>&-
 
       work="$(mktemp -d -t nixrescue-vm-${name}-XXXXXX)"
-      cleanup() { rm -rf "$work"; }
-      trap cleanup EXIT
 
       rc=0
       ${escape (if stVmCommand == null then "false" else stVmCommand)} \
@@ -1081,7 +1108,7 @@ let
         done
       } > "$slots_file.new"
       mv -f "$slots_file.new" "$slots_file"
-      rm -f "$pending_file"
+      rm -f "$claim"
       flock -u 9
       exec 9>&-
 

@@ -56,6 +56,10 @@
   # Every generated self-test tool (record, arm, maintain, vm) builds and passes shellcheck.
   selftest-tools = import ./selftest-tools.nix { inherit pkgs mkReconciler; };
 
+  # The B tool consumes its trigger (pending-b) before it can exit on any path, so the host's
+  # PathExists= path unit cannot refire on an early exit (2026-11-07 start-limit loop on srv).
+  selftest-vm-claim = import ./selftest-vm-claim.nix { inherit pkgs mkReconciler; };
+
   # C, end to end: a real UKI with the self-test option boots, writes its JSON result to the ESP and
   # reboots (QEMU -no-reboot proves the reset; the host reads the JSON back from the disk image).
   selftest-vm-test = import ./selftest-vm-test.nix {
