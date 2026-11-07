@@ -35,7 +35,7 @@
 #                               GPT medium, including the no-mutation reject
 #                               path and repeat idempotence.
 
-{ pkgs, lib, nixpkgs, system, nixrescueModule, overlayStoreModule, nixfsModule, mkUki, mkReconciler, rescueRelease ? null, slotSizeMiB ? 1024 }:
+{ pkgs, lib, nixpkgs, system, nixrescueModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, rescueRelease ? null, slotSizeMiB ? 1024 }:
 
 {
   eval-tests = import ./eval-tests.nix {
@@ -48,6 +48,18 @@
 
   rescue-uefi-boot-vm-test = import ./rescue-uefi-boot-vm-test.nix {
     inherit pkgs lib nixpkgs nixrescueModule overlayStoreModule mkUki;
+  };
+
+  # The slot-choice policy (which slot is written, when the pointer moves) against table fixtures.
+  slot-choice = import ./slot-choice.nix { inherit pkgs lib; };
+
+  # Every generated self-test tool (record, arm, maintain, vm) builds and passes shellcheck.
+  selftest-tools = import ./selftest-tools.nix { inherit pkgs mkReconciler; };
+
+  # C, end to end: a real UKI with the self-test option boots, writes its JSON result to the ESP and
+  # reboots (QEMU -no-reboot proves the reset; the host reads the JSON back from the disk image).
+  selftest-vm-test = import ./selftest-vm-test.nix {
+    inherit pkgs lib nixpkgs nixrescueModule overlayStoreModule selftestModule mkUki;
   };
 
   # Building writeShellApplication runs shellcheck over the complete generated actuator.

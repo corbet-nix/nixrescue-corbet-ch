@@ -1,0 +1,382 @@
+# modules/selftest.nix
+#
+# C: the real-hardware self-test of the installed rescue release. Selected by the kernel option
+# `nixrescue.selftest` (embedded in the signed self-test UKI), it runs WITHOUT any human input: no
+# vault passphrase is asked for, no login is needed. It checks that the boot path this machine will
+# need in an emergency actually worked -- slot resolution, the authenticated RAM copy, the storage
+# and overlay drivers, the visible block devices, a working network, and sshd -- writes one JSON
+# result per release to the ESP, and reboots. systemd-boot's LoaderEntryOneShot guarantees the next
+# boot is the normal default again; the hard watchdog below guarantees the machine always continues
+# even if a check hangs.
+#
+# The result is evidence, not authority: the main system reads it on the next normal boot
+# (lib.mkReconciler's `record` tool) and records pass/fail per slot. This module never decides
+# which slot to boot and never writes a pointer or a boot entry.
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.nixrescue.selftest;
+
+  # GNU date's %3N gives millisecond timings; every check is timed around its own wait.
+  selftestScript = pkgs.writeShellApplication {
+    name = "nixrescue-selftest";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.util-linux
+      pkgs.jq
+      pkgs.gnugrep
+      pkgs.gnused
+      pkgs.iproute2
+      pkgs.systemd
+    ];
+    text = ''
+      set +e
+      state=/run/nixrescue-selftest
+      checks="$state/checks.tsv"
+      mkdir -p "$state"
+      : > "$checks"
+      started_utc="$(date -u +%FT%TZ)"
+      start_ms="$(date +%s%3N)"
+      overall=ok
+
+      ms_now() { date +%s%3N; }
+      add_check() { # <name> <ok|fail> <detail> <ms>
+        printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$checks"
+        [ "$2" = ok ] || overall=fail
+        printf 'nixrescue-selftest: %-16s %s (%sms) %s\n' "$1" "$2" "$4" "$3" >&2
+      }
+
+      # ── slot resolution and the authenticated RAM copy ──────────────────────────────────────
+      t0="$(ms_now)"
+      if [ -r /run/nixrescue-active-slot-info ]; then
+        slot_device="$(sed -n 's/^device=//p' /run/nixrescue-active-slot-info | head -n1)"
+        slot_mode="$(sed -n 's/^mode=//p' /run/nixrescue-active-slot-info | head -n1)"
+        slot_mounted="$(sed -n 's/^mounted=//p' /run/nixrescue-active-slot-info | head -n1)"
+      else
+        slot_device=""; slot_mode=""; slot_mounted=""
+      fi
+      if [ -n "$slot_device" ] && [ -n "$slot_mounted" ]; then
+        add_check slot_resolution ok "device=$slot_device mounted=$slot_mounted" "$(( $(ms_now) - t0 ))"
+      else
+        add_check slot_resolution fail "no authenticated slot was recorded under /run" "$(( $(ms_now) - t0 ))"
+      fi
+
+      t0="$(ms_now)"
+      ram_ok=fail
+      ram_reason="mode=''${slot_mode:-unknown} mounted=''${slot_mounted:-unknown}"
+      if [ "$slot_mode" = "RAM copy" ] && [ -s /run/nixrescue/image.squashfs ]; then
+        case "$slot_mounted" in
+          /dev/loop*) ram_ok=ok; ram_reason="mode=RAM copy mounted=$slot_mounted" ;;
+        esac
+      fi
+      if [ "$ram_ok" = ok ]; then
+        add_check ram_copy ok "$ram_reason" "$(( $(ms_now) - t0 ))"
+      else
+        add_check ram_copy fail "$ram_reason: the slot was not used through a RAM copy" "$(( $(ms_now) - t0 ))"
+      fi
+      slot_label="$(blkid -p -s PART_ENTRY_NAME -o value "$slot_device" 2>/dev/null | head -n1 | tr -d '\r\n')"
+      [ -n "$slot_label" ] || slot_label="$(lsblk -dnro PARTLABEL "$slot_device" 2>/dev/null | head -n1 | tr -d '\r\n')"
+
+      # ── drivers the rescue cannot work without ─────────────────────────────────────────────
+      t0="$(ms_now)"
+      missing=""
+      for module in ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.requireModules}; do
+        [ -d "/sys/module/$module" ] || missing="$missing $module"
+      done
+      if [ -z "$missing" ]; then
+        add_check drivers ok "loaded: ${lib.concatStringsSep " " cfg.requireModules}" "$(( $(ms_now) - t0 ))"
+      else
+        add_check drivers fail "missing modules:$missing" "$(( $(ms_now) - t0 ))"
+      fi
+
+      # ── block devices are visible ──────────────────────────────────────────────────────────
+      t0="$(ms_now)"
+      disks=0
+      for uevent in /sys/class/block/*/uevent; do
+        dir="$(dirname "$uevent")"
+        size="$(cat "$dir/size" 2>/dev/null || echo 0)"
+        [ "''${size:-0}" -gt 0 ] && disks=$((disks + 1))
+      done
+      if [ "$disks" -gt 0 ] && [ -b "$slot_device" ]; then
+        add_check block_devices ok "$disks block devices with data; active slot is a block device" "$(( $(ms_now) - t0 ))"
+      else
+        add_check block_devices fail "block devices=$disks active_slot_block=$([ -b "$slot_device" ] && echo yes || echo no)" "$(( $(ms_now) - t0 ))"
+      fi
+
+      # ── network up ─────────────────────────────────────────────────────────────────────────
+      # The fleet rescue gets its address over DHCP through NetworkManager. The check is the
+      # resulting fact (a global IPv4 address on a non-loopback interface), not the protocol:
+      # a static address is just as usable in an emergency.
+      t0="$(ms_now)"
+      net_ok=fail
+      net_detail="no global IPv4 address appeared"
+      deadline=$(( $(date +%s) + ${toString cfg.networkWaitSec} ))
+      while :; do
+        line="$(ip -o -4 addr show scope global 2>/dev/null | head -n1)"
+        if [ -n "$line" ]; then
+          net_ok=ok
+          net_detail="$line"
+          break
+        fi
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep 1
+      done
+      add_check network "$net_ok" "$net_detail" "$(( $(ms_now) - t0 ))"
+
+      # ── sshd up ────────────────────────────────────────────────────────────────────────────
+      t0="$(ms_now)"
+      ssh_ok=fail
+      deadline=$(( $(date +%s) + ${toString cfg.sshdWaitSec} ))
+      while :; do
+        if systemctl is-active --quiet sshd.service; then ssh_ok=ok; break; fi
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep 1
+      done
+      add_check sshd "$ssh_ok" "$(systemctl is-active sshd.service 2>&1 | head -n1)" "$(( $(ms_now) - t0 ))"
+
+      # ── write the JSON result to the ESP ──────────────────────────────────────────────────
+      release_digest="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^image-sha256=//p' || true)"
+      case "$release_digest" in *[!0-9a-f]*|"") release_digest=unknown ;; esac
+      [ "''${#release_digest}" -eq 64 ] || release_digest=unknown
+      release_size="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^image-size=//p' || true)"
+      [ -n "$release_size" ] || release_size=0
+      init_path="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^init=//p' || true)"
+
+      find_esp() {
+        local dev fstype m pass marker
+        # Two passes: first an ESP that carries the transient self-test UKI this boot came from, then
+        # any ESP with a rescue UKI or pointer. A rescue stick that happens to be plugged in must not
+        # win over the ESP that armed this boot.
+        for pass in selftest rescue; do
+          while IFS=' ' read -r dev fstype; do
+            [ "$fstype" = vfat ] || continue
+            m="$state/esp-probe"
+            mkdir -p "$m"
+            mount -o ro "$dev" "$m" 2>/dev/null || continue
+            if [ "$pass" = selftest ]; then
+              marker="$m/EFI/Linux/nixrescue-selftest.efi"
+            else
+              marker="$m/EFI/Linux/nixrescue.efi"
+            fi
+            if [ -e "$marker" ] || { [ "$pass" = rescue ] && [ -d "$m/EFI/nixrescue" ]; }; then
+              umount "$m"
+              printf '%s' "$dev"
+              return 0
+            fi
+            umount "$m"
+          done < <(lsblk -rno PATH,FSTYPE 2>/dev/null)
+        done
+        return 1
+      }
+
+      t0="$(ms_now)"
+      esp_detail=""
+      esp_ok=fail
+      if esp_device="$(find_esp)"; then
+        esp_mount="$state/esp"
+        mkdir -p "$esp_mount"
+        if mount -o rw "$esp_device" "$esp_mount" 2>/dev/null; then
+          target_dir="$esp_mount${cfg.resultsDir}"
+          # Prove the result directory accepts a write BEFORE the JSON claims it did. The probe is
+          # removed at once; a full ESP or a read-only remount fails here, not in the evidence.
+          if mkdir -p "$target_dir" 2>/dev/null \
+            && printf 'nixrescue-selftest probe\n' > "$target_dir/.selftest-probe" 2>/dev/null \
+            && sync "$target_dir/.selftest-probe" 2>/dev/null; then
+            rm -f "$target_dir/.selftest-probe"
+            esp_ok=ok
+            esp_detail="$esp_device:${cfg.resultsDir}/$release_digest.json"
+          else
+            esp_detail="the ESP accepted no write at ${cfg.resultsDir}"
+          fi
+          add_check esp_write "$esp_ok" "$esp_detail" "$(( $(ms_now) - t0 ))"
+
+          if [ "$esp_ok" = ok ]; then
+            checks_json="$(jq -Rn '[inputs | split("\t") | {key: .[0], value: {ok: (.[1] == "ok"), ms: (.[3] | tonumber), detail: .[2]}}] | from_entries' < "$checks")"
+            finished_utc="$(date -u +%FT%TZ)"
+            duration_ms="$(( $(ms_now) - start_ms ))"
+            if [ "$overall" = ok ]; then passed=true; else passed=false; fi
+            jq -cn \
+              --arg schema "nixrescue-selftest-v1" \
+              --arg release "$release_digest" \
+              --argjson release_size "$release_size" \
+              --arg init "$init_path" \
+              --arg started "$started_utc" \
+              --arg finished "$finished_utc" \
+              --argjson duration_ms "$duration_ms" \
+              --argjson passed "$passed" \
+              --arg slot_device "$slot_device" \
+              --arg slot_label "$slot_label" \
+              --arg slot_mode "$slot_mode" \
+              --arg boot_id "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" \
+              --argjson checks "$checks_json" \
+              '{schema: $schema, release: $release, release_size: $release_size, init: $init,
+                started: $started, finished: $finished, duration_ms: $duration_ms, passed: $passed,
+                slot: {device: $slot_device, label: $slot_label, mode: $slot_mode}, boot_id: $boot_id,
+                checks: $checks}' > "$target_dir/.$release_digest.json.tmp"
+            sync "$target_dir/.$release_digest.json.tmp" 2>/dev/null || true
+            mv -f "$target_dir/.$release_digest.json.tmp" "$target_dir/$release_digest.json" || true
+            sync
+          fi
+          umount "$esp_mount" 2>/dev/null || true
+        else
+          esp_detail="could not mount $esp_device read-write"
+          add_check esp_write "$esp_ok" "$esp_detail" "$(( $(ms_now) - t0 ))"
+        fi
+      else
+        esp_detail="no vfat ESP carrying the rescue entry was found"
+        add_check esp_write "$esp_ok" "$esp_detail" "$(( $(ms_now) - t0 ))"
+      fi
+
+      summary="nixrescue-selftest: RESULT passed=$([ "$overall" = ok ] && echo true || echo false) release=$release_digest json=''${esp_detail:-none}"
+      printf '%s\n' "$summary" > /dev/console 2>/dev/null || true
+      [ -c /dev/ttyS0 ] && printf '%s\n' "$summary" > /dev/ttyS0 2>/dev/null || true
+      printf '%s\n' "$summary"
+
+      sync
+      ${cfg.rebootCommand} || { echo "nixrescue-selftest: reboot command failed; forcing one" >&2; echo b > /proc/sysrq-trigger; }
+    '';
+  };
+in
+{
+  options.nixrescue.selftest = {
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Compose the self-test capability. It is dormant on every normal boot and only runs when the
+        kernel command line carries `kernelOption` (embedded in the signed self-test UKI). Importing
+        this module is the opt-in; no other switch exists.
+      '';
+    };
+
+    kernelOption = lib.mkOption {
+      type = lib.types.str;
+      default = "nixrescue.selftest";
+      description = "The kernel command-line option that selects the self-test.";
+    };
+
+    timeoutSec = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 180;
+      description = ''
+        The hard bound. A stage-1 watchdog reboots if the initrd still runs at this monotonic
+        uptime, and a stage-2 timer (`OnBootSec`) reboots if the system is still up this long after
+        boot. The normal self-test finishes far earlier and reboots itself.
+      '';
+    };
+
+    requireModules = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "squashfs" "overlay" "loop" "vfat" ];
+      description = "Kernel modules that must be present (as /sys/module entries) for the boot path.";
+    };
+
+    networkWaitSec = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 30;
+      description = "How long to wait for a global IPv4 address before the network check fails.";
+    };
+
+    sshdWaitSec = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 30;
+      description = "How long to wait for sshd before the check fails.";
+    };
+
+    resultsDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/EFI/nixrescue/selftest";
+      description = "Directory on the ESP that receives one `<release>.json` per self-test boot.";
+    };
+
+    releaseInfoCommand = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/current-system/sw/bin/nixrescue-release-info";
+      description = ''
+        Absolute command that reports the release identity authenticated by the booted UKI. The
+        module ships it through modules/nixrescue.nix; an absolute path because both the service
+        unit and the writeShellApplication wrapper replace PATH.
+      '';
+    };
+
+    rebootCommand = lib.mkOption {
+      type = lib.types.str;
+      default = "systemctl reboot -ff --no-block";
+      description = "How the self-test leaves the machine. The watchdog is the backstop.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    # The initrd watchdog cannot use `sysctl`; make Magic SysRq available from the kernel command
+    # line so its last resort is not itself a hang. A rescue trusts physical access by design.
+    boot.kernelParams = [ "sysrq_always_enabled=1" ];
+
+    systemd.services.nixrescue-selftest = {
+      description = "nixrescue: automatic self-test of the installed rescue release (C)";
+      unitConfig = {
+        ConditionKernelCommandLine = cfg.kernelOption;
+        DefaultDependencies = false;
+      };
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-udev-settle.service" "NetworkManager.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        TimeoutStartSec = cfg.timeoutSec + 60;
+        ExecStart = "${selftestScript}/bin/nixrescue-selftest";
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
+      };
+    };
+
+    # Stage-1 half of the hard bound: it starts early, counts from boot, and cannot outlive
+    # switch-root (initrd units are stopped there), so it only catches a stage-1 hang.
+    boot.initrd.systemd.services.nixrescue-selftest-deadline = {
+      description = "nixrescue self-test: hard deadline in the initrd";
+      unitConfig = {
+        ConditionKernelCommandLine = cfg.kernelOption;
+        DefaultDependencies = false;
+      };
+      wantedBy = [ "initrd.target" ];
+      after = [ "systemd-modules-load.service" ];
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${pkgs.writeShellScript "nixrescue-selftest-deadline-initrd" ''
+          set +e
+          deadline=${toString cfg.timeoutSec}
+          now=$(cut -d. -f1 /proc/uptime)
+          [ "''${now:-0}" -lt "$deadline" ] && sleep $((deadline - now))
+          echo "nixrescue-selftest: hard deadline ${toString cfg.timeoutSec}s reached in the initrd; rebooting" > /dev/console
+          sync
+          echo b > /proc/sysrq-trigger
+        ''}";
+      };
+    };
+
+    # Stage-2 half: fires `timeoutSec` after BOOT (CLOCK_MONOTONIC includes stage 1), so a hang
+    # anywhere after switch-root still ends in a reboot.
+    systemd.services.nixrescue-selftest-deadline = {
+      description = "nixrescue self-test: hard deadline in stage 2";
+      unitConfig.ConditionKernelCommandLine = cfg.kernelOption;
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.writeShellScript "nixrescue-selftest-deadline" ''
+          set +e
+          echo "nixrescue-selftest: hard deadline ${toString cfg.timeoutSec}s reached in stage 2; rebooting" > /dev/console
+          sync
+          ${cfg.rebootCommand} || echo b > /proc/sysrq-trigger
+        ''}";
+      };
+    };
+
+    systemd.timers.nixrescue-selftest-deadline = {
+      unitConfig.ConditionKernelCommandLine = cfg.kernelOption;
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = cfg.timeoutSec;
+        AccuracySec = "1s";
+        Unit = "nixrescue-selftest-deadline.service";
+      };
+    };
+  };
+}

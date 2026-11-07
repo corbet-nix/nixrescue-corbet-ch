@@ -273,6 +273,29 @@ in
       nixrescue: run nixrescue-release-info for the authenticated release identity
     '';
 
+    # One machine-readable line on the console and on ttyS0 as soon as stage 2 is up. The QEMU boot
+    # test (B) of the fleet reconciler reads it from the serial log; a human at a console sees the
+    # same line. It names what the initrd authenticated, not what a file claims.
+    systemd.services.nixrescue-ready-marker = {
+      description = "nixrescue: announce the authenticated release and the resolved slot";
+      wantedBy = [ "multi-user.target" ];
+      path = [ pkgs.coreutils pkgs.util-linux pkgs.gnugrep pkgs.gnused ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        digest="$(${config.system.path}/bin/nixrescue-release-info 2>/dev/null | sed -n 's/^image-sha256=//p' || true)"
+        device="$(sed -n 's/^device=//p' /run/nixrescue-active-slot-info 2>/dev/null | head -n1 || true)"
+        mode="$(sed -n 's/^mode=//p' /run/nixrescue-active-slot-info 2>/dev/null | head -n1 || true)"
+        label="$(lsblk -dnro PARTLABEL "$device" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+        msg="FLEET-RESCUE-READY release=''${digest:-unknown} slot=''${device:-unknown} label=''${label:-unknown} mode=''${mode:-unknown} boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+        printf '%s\n' "$msg" > /dev/console 2>/dev/null || true
+        [ -c /dev/ttyS0 ] && printf '%s\n' "$msg" > /dev/ttyS0 2>/dev/null || true
+        printf '%s\n' "$msg"
+      '';
+    };
+
     assertions = [
       {
         assertion = !cfg.ssh.enable || cfg.authorizedKeys != [ ];

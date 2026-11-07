@@ -89,6 +89,8 @@
       # modules/nixrescue.nix for the full SCOPE.
       nixosModules.nixrescue = ./modules/nixrescue.nix;
       nixosModules.overlayStore = ./modules/overlay-store.nix;
+      # C: the automatic real-hardware self-test (kernel option nixrescue.selftest).
+      nixosModules.selftest = ./modules/selftest.nix;
       nixosModules.default = self.nixosModules.nixrescue;
 
       # Plain release and reconciliation functions keep the content and
@@ -113,6 +115,7 @@
         modules = [
           self.nixosModules.nixrescue
           self.nixosModules.overlayStore
+          self.nixosModules.selftest
           nixfs.nixosModules.default
           ./examples/rescue/configuration.nix
         ];
@@ -130,6 +133,7 @@
           nixfsModule = nixfs.nixosModules.default;
           mkUki = nixboot.lib.mkUki;
           overlayStoreModule = self.nixosModules.overlayStore;
+          selftestModule = self.nixosModules.selftest;
           mkReconciler = self.lib.mkReconciler;
           # Only meaningful on rescueSystem -- see checks/default.nix's own handling of null.
           rescueRelease =
@@ -141,6 +145,7 @@
               self.lib.mkRelease {
                 pkgs = pkgsFor system;
                 inherit toplevel;
+                selfTest = true;
                 mkUki = { kernelParamFile, ... }: nixboot.lib.mkUki {
                   pkgs = pkgsFor system;
                   name = "nixrescue-example";
