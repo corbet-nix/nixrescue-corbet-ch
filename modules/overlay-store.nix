@@ -528,8 +528,11 @@ in
         log "FATAL: no slot matches the UKI's signed image digest and init path $init_path"
         log "every candidate probed for ${toString cfg.slotSearchSeconds}s:"
         if [ -s "$rejections" ]; then
+          # The whole list, on the console too: this is the sentence a human standing at the
+          # machine needs, and it must not require knowing journalctl to read it.
           sed 's/^/nixrescue:   /' "$rejections" >&2
           sed 's/^/nixrescue:   /' "$rejections" >> "$logFile"
+          sed 's/^/nixrescue:   /' "$rejections" > /dev/console 2>/dev/null || true
         else
           log "  no partition named nixrescue or nixrescue-[a-z] was found at all"
         fi
