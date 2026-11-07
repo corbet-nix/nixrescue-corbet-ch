@@ -67,6 +67,11 @@ pkgs.testers.nixosTest {
     # reason that has nothing to do with what it's actually checking.
     boot.kernelModules = [ "squashfs" "dm-crypt" "dm_mod" ];
 
+    # nixfs owns filesystems, not LUKS (cryptsetup belongs to nixluks, and its catalogue says so
+    # explicitly), yet THIS test's scenario opens a LUKS container with cryptsetup. Declare the
+    # tool the test calls instead of relying on another module to leak it into PATH.
+    environment.systemPackages = [ pkgs.cryptsetup ];
+
     # vdb is the synthetic broken disk (LUKS + btrfs) carved up below.
     virtualisation.emptyDiskImages = [ 300 ];
     virtualisation.memorySize = 1024;
