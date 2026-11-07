@@ -195,9 +195,14 @@ in
       logFile=/run/nixrescue-resolve.log
       : > "$rejections"
       : > "$logFile"
+      # Three destinations on purpose: the journal (what `journalctl -xb` shows from the emergency
+      # shell), /run (survives switch_root, so the running rescue can still say what it did), and
+      # the CONSOLE -- a human standing at a machine whose rescue found nothing must see the list of
+      # candidates and their reasons without first having to know how to ask for it.
       log() {
         printf 'nixrescue: %s\n' "$*" >> "$logFile"
         printf 'nixrescue: %s\n' "$*" >&2
+        printf 'nixrescue: %s\n' "$*" > /dev/console 2>/dev/null || true
       }
       log "resolving which cold-mode slot to boot from"
 
