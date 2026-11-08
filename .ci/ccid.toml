@@ -14,6 +14,10 @@ mode = "eval"
 kind = "nix"
 mode = "list"
 
+# `all-systems` builds every system's checks and therefore needs a builder per
+# system; the heavy runner is x86_64 only. `eval` already evaluates all systems
+# without building, so the declaration stays here for a future mixed-arch
+# builder but the job does not select it.
 [checks.all-systems]
 kind = "nix"
 mode = "all-systems"
@@ -25,7 +29,7 @@ render_schema = 2
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "heavy"
-checks = ["native", "eval", "list", "all-systems"]
+checks = ["native", "eval", "list"]
 workflow = "ci"
 command = ["bash", ".ci/run-cached.sh"]
 events = ["manual"]

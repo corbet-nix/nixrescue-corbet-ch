@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "ca77f680633b3fa822452cd04d9abfe5e8e51963b1d5e91ea151b0c3677be26e",
+  "manifest_sha256": "45f85af169eda0c8a53de4d6ffad1ba129bdb438bc7ac8ba6e546592e453129d",
   "jobs": {
     "verify": {
       "job": "verify",
@@ -10,8 +10,7 @@
       "checks": [
         "native",
         "eval",
-        "list",
-        "all-systems"
+        "list"
       ],
       "workflow": "ci",
       "command": [
