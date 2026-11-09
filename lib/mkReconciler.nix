@@ -1025,12 +1025,24 @@ let
       claim="$state_dir/pending-b.running.$$"
       mv -f "$pending_file" "$claim" 2>/dev/null || exit 0
 
+      # A run cut short by a stop (a system switch that changes this unit, a manual stop, a crash)
+      # is not a test result: the gate was killed, nothing was recorded, and the consumed marker
+      # would otherwise leave the slot "pending" forever with no trigger. Put the trigger back as
+      # the script leaves; the path unit or the timer then runs the gate again. A normal end --
+      # pass, fail, defer or stale -- clears the claim and does not restore it: `restore` stays
+      # "no" until the gate is actually about to run.
       work=""
+      restore=no
       cleanup() {
+        if [ "$restore" = yes ] && [ -e "$claim" ]; then
+          mv -f "$claim" "$pending_file" 2>/dev/null || true
+        fi
         rm -f "$claim"
         [ -z "$work" ] || rm -rf "$work"
       }
       trap cleanup EXIT
+      trap 'exit 143' TERM
+      trap 'exit 130' INT
 
       ${lib.optionalString (stVm == null) ''
       exit 0
@@ -1075,10 +1087,12 @@ let
       work="$(mktemp -d -t nixrescue-vm-${name}-XXXXXX)"
 
       rc=0
+      restore=yes
       ${escape (if stVmCommand == null then "false" else stVmCommand)} \
         --release "$release" --size "$size" --device "$device" --label "$label" --uki "$uki" \
         --work "$work" --timeout ${toString stVmTimeoutSec} \
         ${lib.optionalString stVmGate ''--vault "$state_dir/test-vault.img" ''}|| rc=$?
+      restore=no
 
       exec 9>"$state_dir/lock"
       flock -w 300 9

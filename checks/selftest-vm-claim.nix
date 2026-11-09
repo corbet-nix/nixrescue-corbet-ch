@@ -14,6 +14,8 @@
 #      holds vm.lock
 #   5. marker whose slot is no   -> consumed, gate not run (a stale announcement cannot loop).
 #      longer "pending"
+#   6. SIGTERM to a RUNNING gate -> the trigger comes back (the interrupted run is not a result),
+#      no claim survives, the slot stays "pending", and the next normal run records the pass.
 # After every run no pending-b.running.* claim may be left behind.
 { pkgs, mkReconciler }:
 
@@ -35,6 +37,9 @@ let
       exit 97
     fi
     printf '%s\n' "$*" >> ${stateDir}/gate.log
+    if [ -n "''${FAKE_GATE_SLEEP:-}" ]; then
+      sleep "''${FAKE_GATE_SLEEP}"
+    fi
     exit "''${FAKE_GATE_RC:-0}"
   '';
   r = mkReconciler {
@@ -126,6 +131,40 @@ pkgs.runCommand "nixrescue-selftest-vm-claim" { nativeBuildInputs = [ pkgs.util-
   ${vm}
   assert_clean "stale marker"
   [ "$(gate_runs)" = 2 ] || { echo "a stale marker must not run the gate" >&2; exit 1; }
+
+  # 6. a RUNNING gate that is stopped (SIGTERM, as systemd sends when the unit is stopped) is not a
+  #    result: the trigger comes back, the slot stays pending, and no claim is left behind. The
+  #    next normal run then records the real outcome. Bash defers the trap until its foreground
+  #    child (the gate) exits, so the fake gate sleeps briefly and the kill lands mid-run.
+  write_slots pending
+  write_pending
+  FAKE_GATE_SLEEP=3 ${vm} &
+  victim=$!
+  ${pkgs.coreutils}/bin/sleep 0.5
+  kill -TERM "$victim"
+  wait "$victim" || true
+  [ -e "$state/pending-b" ] || { echo "an interrupted run must put the trigger back" >&2; exit 1; }
+  for leftover in "$state"/pending-b.running.*; do
+    [ -e "$leftover" ] || continue
+    echo "an interrupted run left a claim behind: $leftover" >&2
+    exit 1
+  done
+  grep -q "^${slot}	${digest}	pending	" "$state/slots" || {
+    echo "an interrupted run must not record a pass or a fail" >&2
+    exit 1
+  }
+  [ "$(gate_runs)" = 3 ] || { echo "the interrupted gate must have started exactly once" >&2; exit 1; }
+
+  # 7. the restored trigger is consumed by the next normal run, which records its pass. (The fake
+  #    release carries no valid init path, so the reconciler after a pass exits 1; that is the
+  #    fixture, not the tool, and this case is about the trigger and the recorded result.)
+  FAKE_GATE_RC=0 ${vm} || true
+  assert_clean "retried after interruption"
+  [ "$(gate_runs)" = 4 ] || { echo "the retry must run the gate once" >&2; exit 1; }
+  grep -q "^${slot}	${digest}	pass	" "$state/slots" || {
+    echo "the retry did not record the pass" >&2
+    exit 1
+  }
 
   touch "$out"
 ''
