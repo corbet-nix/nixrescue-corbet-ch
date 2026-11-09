@@ -110,6 +110,7 @@ let
       pkgs.binutils
       pkgs.gnugrep
       pkgs.gnused
+      pkgs.squashfsTools
     ] ++ lib.optionals signEnabled [ pkgs.sbsigntool ];
     text = ''
       set -euo pipefail
@@ -335,17 +336,23 @@ let
       }
 
       slot_has_release() {
-        local slot="$1" init="$2" relative
+        local slot="$1" init="$2" relative listing
         local hash="$3" size="$4"
         slot_matches_image "$slot" "$hash" "$size" || return 1
         [ -b "$slot" ] || return 1
         relative="''${init#/nix/store/}"
-        mount -t squashfs -o ro "$slot" "$probe" >/dev/null 2>&1 || return 1
-        if [ -e "$probe/$relative" ] && [ -r "$probe/nix-path-registration" ]; then
-          umount "$probe"
-          return 0
-        fi
-        umount "$probe"
+        # Read the squashfs metadata instead of mounting it: the main in front of a rescue is
+        # not guaranteed to have the squashfs filesystem module loaded/available (the Elitebook
+        # on 2026-11-09 failed `mount -t squashfs` with "unknown filesystem type"), and the
+        # verifier only needs to list two paths. unsquashfs reads the slot read-only.
+        listing="$(unsquashfs -l "$slot" 2>/dev/null)" || return 1
+        case "$listing" in
+          *"squashfs-root/$relative"*) ;;
+          *) return 1 ;;
+        esac
+        case "$listing" in
+          *"squashfs-root/nix-path-registration"*) return 0 ;;
+        esac
         return 1
       }
 
@@ -1268,7 +1275,11 @@ let
         echo "nixrescue-wifi-seal-${name}: the sops PCR key does not match $public_key" >&2
         exit 1
       }
+      # Sign the ready phase only: the self-test service waits for systemd-pcrphase.service, so
+      # the PCR 11 it decrypts under is exactly this phase. A single-entry signature makes the
+      # encrypt/decrypt policy unambiguous.
       "$measure" sign "''${measure_args[@]}" --bank=sha256 \
+        --phase=enter-initrd:leave-initrd:sysinit:ready \
         --private-key="$work/pcr.key" --public-key="$public_key" > "$work/signature.json"
 
       # The PSK is read through a pipe from the same bundle and written only to the tmpfs work

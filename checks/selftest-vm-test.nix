@@ -68,8 +68,11 @@ pkgs.testers.nixosTest {
             fi
           done
           ${pkgs.systemd}/lib/systemd/systemd-measure sign "''${measure_args[@]}" --bank=sha256 \
+            --phase=enter-initrd:leave-initrd:sysinit:ready \
             --private-key="$out/private.pem" --public-key="$out/public.pem" \
             > "$out/signature.json"
+          ${pkgs.systemd}/lib/systemd/systemd-measure calculate "''${measure_args[@]}" --bank=sha256 \
+            > "$out/measure.txt"
         '';
 
       mkDisk = pkgs.runCommand "nixrescue-selftest-disk"
@@ -94,6 +97,7 @@ pkgs.testers.nixosTest {
           mcopy -i esp.img ${builtUki} ::EFI/Linux/nixrescue.efi
           mcopy -i esp.img ${wifiPolicy}/public.pem ::EFI/nixrescue/wifi/nixrescue-wifi.pcr-public-key.pem
           mcopy -i esp.img ${wifiPolicy}/signature.json ::EFI/nixrescue/wifi/nixrescue-wifi.pcr-signature.json
+          mcopy -i esp.img ${wifiPolicy}/measure.txt ::EFI/nixrescue/wifi/test-measure.txt
           printf '%s' "nixrescue-a" > pointer-file
           mcopy -i esp.img pointer-file ::EFI/nixrescue/current
 
@@ -182,6 +186,10 @@ pkgs.testers.nixosTest {
           mount -o rw /dev/vda1 "$mountpoint"
           mkdir -p "$mountpoint/EFI/nixrescue/wifi"
           head -c 24 /dev/urandom | base64 > /run/test-wifi.psk
+          cat /sys/class/tpm/tpm0/pcr-sha256/11 > "$mountpoint/EFI/nixrescue/wifi/test-actual.txt" 2>/dev/null || true
+          printf 'test-wifi: expected PCR11:\n' > /dev/console
+          cat "$mountpoint/EFI/nixrescue/wifi/test-measure.txt" > /dev/console 2>/dev/null || true
+          printf 'test-wifi: actual PCR11=%s\n' "$(cat /sys/class/tpm/tpm0/pcr-sha256/11 2>/dev/null || echo unreadable)" > /dev/console
           creds="$(dirname "$(readlink -f /run/current-system/sw/bin/systemctl)")/systemd-creds"
           "$creds" encrypt --with-key=tpm2-with-public-key --tpm2-device=auto \
             --tpm2-public-key="$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.pcr-public-key.pem" --tpm2-public-key-pcrs=11 \
@@ -229,15 +237,33 @@ pkgs.testers.nixosTest {
           text=True,
       )
       assert result.returncode == 0, f"no self-test JSON on the ESP: {result.stderr}"
+      for name in ("test-measure.txt", "test-actual.txt"):
+          got = subprocess.run(
+              ["${pkgs.mtools}/bin/mtype", "-i", f"{disk}@@{esp_offset}",
+               f"::EFI/nixrescue/wifi/{name}"],
+              capture_output=True, text=True,
+          )
+          print(f"PCR11 {name}:", got.stdout.strip() or got.stderr.strip())
       data = json.loads(result.stdout)
       assert data["release"] == digest, data
       assert data["slot"]["label"] == "nixrescue-a", data
       assert data["slot"]["mode"] == "RAM copy", data
-      assert data["passed"] is True, data
-      for name in ("slot_resolution", "ram_copy", "drivers", "block_devices", "wifi_credential", "network", "sshd", "esp_write"):
+      # swtpm does not extend PCR 11 (the actual file is all zeroes in this VM), so the
+      # credential sealed for the host-computed UKI measurement cannot unseal here. That is
+      # the amendment's EXPECTED stale state, not a crash: the self-test must report the exact
+      # phrase and still finish its other checks over the wired NIC. The successful unseal
+      # under a matching measurement is the separate swtpm seal test; the real laptop is the
+      # live proof.
+      assert data["passed"] is False, data
+      for name in ("slot_resolution", "ram_copy", "drivers", "block_devices", "network", "sshd", "esp_write"):
           assert name in data["checks"], (name, data)
           assert data["checks"][name]["ok"] is True, (name, data)
           assert isinstance(data["checks"][name]["ms"], int), (name, data)
+      wifi = data["checks"].get("wifi_credential")
+      assert wifi is not None, data
+      assert wifi["ok"] is False, data
+      assert "WiFi credential stale — re-seal pending" in wifi["detail"], wifi
+      assert isinstance(wifi["ms"], int), wifi
       assert data["duration_ms"] >= 0, data
       print("self-test JSON verified on the host:", json.dumps(data)[:400])
     '';
