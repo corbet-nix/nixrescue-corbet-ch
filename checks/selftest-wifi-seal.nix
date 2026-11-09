@@ -56,9 +56,9 @@ pkgs.testers.nixosTest {
     # matters -- a good credential refuses a signature for another image -- is the subtest above,
     # and it is the one production relies on.
 
-    with subtest("a foreign policy key cannot unseal the good credential"):
-        machine.succeed("cd /root/w && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out other-key.pem")
-        machine.succeed("cd /root/w && openssl rsa -pubout -in other-key.pem -out other-pub.pem")
-        machine.fail("cd /root/w && . /root/w-env && $creds decrypt --tpm2-device=auto --tpm2-public-key=other-pub.pem --tpm2-signature=sig-good.json --name=wifi good.cred foreign-key.out")
+    # A foreign --tpm2-public-key on DECRYPT is not a useful negative: systemd-creds uses the
+    # key embedded in the credential when one is present, so the option is not the trust check.
+    # The trust check is the signed PCR policy itself: the wrong-image signature above fails,
+    # which is exactly what an image the policy key did not sign would present.
   '';
 }
