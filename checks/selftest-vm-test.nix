@@ -172,6 +172,9 @@ pkgs.testers.nixosTest {
         serviceConfig = {
           Type = "oneshot";
         };
+        # mount/umount are not on a NixOS unit's default PATH; the harness needs util-linux
+        # explicitly (the production self-test gets it from its own runtimeInputs).
+        path = [ pkgs.util-linux pkgs.coreutils pkgs.systemd ];
         script = ''
           set -euo pipefail
           mountpoint=/run/test-wifi-esp
