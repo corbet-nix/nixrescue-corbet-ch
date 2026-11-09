@@ -27,6 +27,7 @@ let
       pkgs.gnugrep
       pkgs.gnused
       pkgs.iproute2
+      pkgs.networkmanager
       pkgs.systemd
     ];
     text = ''
@@ -103,50 +104,13 @@ let
         add_check block_devices fail "block devices=$disks active_slot_block=$([ -b "$slot_device" ] && echo yes || echo no)" "$(( $(ms_now) - t0 ))"
       fi
 
-      # ── network up ─────────────────────────────────────────────────────────────────────────
-      # The fleet rescue gets its address over DHCP through NetworkManager. The check is the
-      # resulting fact (a global IPv4 address on a non-loopback interface), not the protocol:
-      # a static address is just as usable in an emergency.
-      t0="$(ms_now)"
-      net_ok=fail
-      net_detail="no global IPv4 address appeared"
-      deadline=$(( $(date +%s) + ${toString cfg.networkWaitSec} ))
-      while :; do
-        line="$(ip -o -4 addr show scope global 2>/dev/null | head -n1)"
-        if [ -n "$line" ]; then
-          net_ok=ok
-          net_detail="$line"
-          break
-        fi
-        [ "$(date +%s)" -ge "$deadline" ] && break
-        sleep 1
-      done
-      add_check network "$net_ok" "$net_detail" "$(( $(ms_now) - t0 ))"
-
-      # ── sshd up ────────────────────────────────────────────────────────────────────────────
-      t0="$(ms_now)"
-      ssh_ok=fail
-      deadline=$(( $(date +%s) + ${toString cfg.sshdWaitSec} ))
-      while :; do
-        if systemctl is-active --quiet sshd.service; then ssh_ok=ok; break; fi
-        [ "$(date +%s)" -ge "$deadline" ] && break
-        sleep 1
-      done
-      add_check sshd "$ssh_ok" "$(systemctl is-active sshd.service 2>&1 | head -n1)" "$(( $(ms_now) - t0 ))"
-
-      # ── write the JSON result to the ESP ──────────────────────────────────────────────────
-      release_digest="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^image-sha256=//p' || true)"
-      case "$release_digest" in *[!0-9a-f]*|"") release_digest=unknown ;; esac
-      [ "''${#release_digest}" -eq 64 ] || release_digest=unknown
-      release_size="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^image-size=//p' || true)"
-      [ -n "$release_size" ] || release_size=0
-      init_path="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^init=//p' || true)"
-
+      # ── the ESP that armed this boot ───────────────────────────────────────────────────────
+      # Two passes: first an ESP that carries the transient self-test UKI this boot came from, then
+      # any ESP with a rescue UKI or pointer. A rescue stick that happens to be plugged in must not
+      # win over the ESP that armed this boot. Used for the sealed WiFi credential below and for
+      # the self-test result at the end.
       find_esp() {
         local dev fstype m pass marker
-        # Two passes: first an ESP that carries the transient self-test UKI this boot came from, then
-        # any ESP with a rescue UKI or pointer. A rescue stick that happens to be plugged in must not
-        # win over the ESP that armed this boot.
         for pass in selftest rescue; do
           while IFS=' ' read -r dev fstype; do
             [ "$fstype" = vfat ] || continue
@@ -168,6 +132,141 @@ let
         done
         return 1
       }
+
+      ${lib.optionalString cfg.wifi.enable ''
+      # ── sealed WiFi credential ─────────────────────────────────────────────────────────────
+      # The reconciler seals the CORBET PSK from sops against this self-test UKI's TPM PCR 11 and
+      # writes the credential, the PCR policy public key and the signed PCR policy to the ESP. No
+      # plaintext exists on any disk: the unsealed PSK lives in this tmpfs state directory only,
+      # is handed to NetworkManager through a 0600 keyfile in /run, and is shredded below. A stale
+      # seal (an update changed the UKI, or the TPM was cleared) is an expected state, not a
+      # crash: it is reported with the exact "re-seal pending" line and the next reconcile fixes it.
+      t0="$(ms_now)"
+      wifi_id=${lib.escapeShellArg cfg.wifi.credentialName}
+      wifi_ssid=${lib.escapeShellArg cfg.wifi.ssid}
+      wifi_dir=${lib.escapeShellArg cfg.wifi.credentialDir}
+      wifi_ok=fail
+      wifi_detail=""
+      wifi_checked=no
+      wifi_plain="$state/wifi/wifi.psk"
+      wifi_iface="$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2 == "wifi" { print $1; exit }')"
+      mkdir -p "$state/wifi"
+      if esp_device="$(find_esp)"; then
+        wifi_mount="$state/wifi-esp"
+        mkdir -p "$wifi_mount"
+        if mount -o ro "$esp_device" "$wifi_mount" 2>/dev/null; then
+          for f in "$wifi_id.cred" "$wifi_id.pcr-public-key.pem" "$wifi_id.pcr-signature.json"; do
+            if [ -r "$wifi_mount$wifi_dir/$f" ]; then
+              cp "$wifi_mount$wifi_dir/$f" "$state/wifi/$f"
+            fi
+          done
+          umount "$wifi_mount" 2>/dev/null || true
+        fi
+      fi
+      if [ -z "$wifi_iface" ] && [ ! -r "$state/wifi/$wifi_id.cred" ]; then
+        # A machine with no WiFi hardware and no sealed credential (srv's wired rescue) has no
+        # WiFi work to do. The check is omitted rather than failed; the network check still runs
+        # over the wired NIC. The shared release is therefore safe on every host.
+        wifi_detail="no WiFi interface and no sealed credential"
+      elif [ ! -r "$state/wifi/$wifi_id.cred" ] \
+        || [ ! -r "$state/wifi/$wifi_id.pcr-public-key.pem" ] \
+        || [ ! -r "$state/wifi/$wifi_id.pcr-signature.json" ]; then
+        wifi_checked=yes
+        wifi_detail="WiFi credential stale — re-seal pending (the ESP carries no complete sealed credential in $wifi_dir)"
+      elif systemd-creds decrypt --tpm2-device=auto --name="$wifi_id" \
+          --tpm2-public-key="$state/wifi/$wifi_id.pcr-public-key.pem" \
+          --tpm2-signature="$state/wifi/$wifi_id.pcr-signature.json" \
+          "$state/wifi/$wifi_id.cred" "$wifi_plain" 2>"$state/wifi/decrypt.err"; then
+        wifi_checked=yes
+        wifi_ok=ok
+        wifi_detail="unsealed ESP:$wifi_dir/$wifi_id.cred for SSID $wifi_ssid"
+        if [ -n "$wifi_iface" ]; then
+          wifi_keyfile="/run/NetworkManager/system-connections/$wifi_id.nmconnection"
+          install -d -m 0700 /run/NetworkManager/system-connections
+          rm -f "$wifi_keyfile"
+          install -m 0600 /dev/null "$wifi_keyfile"
+          {
+            printf '[connection]\nid=%s\ntype=wifi\nautoconnect=true\nautoconnect-priority=100\n\n' "$wifi_id"
+            printf '[wifi]\nmode=infrastructure\nssid=%s\n\n' "$wifi_ssid"
+            printf '[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n\n' "$(cat "$wifi_plain")"
+            printf '[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n'
+          } > "$wifi_keyfile"
+          if nmcli connection reload >/dev/null 2>&1 \
+            && nmcli --wait ${toString cfg.wifi.connectTimeoutSec} connection up "$wifi_id" \
+              >/dev/null 2>"$state/wifi/nmcli.err"; then
+            wifi_detail="$wifi_detail; NetworkManager connected $wifi_iface"
+          else
+            wifi_ok=fail
+            wifi_detail="WiFi credential unsealed but NetworkManager could not connect on $wifi_iface ($(tail -n1 "$state/wifi/nmcli.err" 2>/dev/null || true))"
+          fi
+        else
+          wifi_detail="$wifi_detail; no WiFi interface is present"
+        fi
+      else
+        wifi_checked=yes
+        wifi_detail="WiFi credential stale — re-seal pending (the TPM policy does not match this boot: $(tail -n1 "$state/wifi/decrypt.err" 2>/dev/null || true))"
+      fi
+      if [ "$wifi_checked" = yes ]; then
+        add_check wifi_credential "$wifi_ok" "$wifi_detail" "$(( $(ms_now) - t0 ))"
+      else
+        echo "nixrescue-selftest: wifi_credential skipped ($wifi_detail)" >&2
+      fi
+      ''}
+
+      # ── network up ─────────────────────────────────────────────────────────────────────────
+      # The fleet rescue gets its address over DHCP through NetworkManager. The check is the
+      # resulting fact (a global IPv4 address on a non-loopback interface), not the protocol:
+      # a static address is just as usable in an emergency.
+      t0="$(ms_now)"
+      net_ok=fail
+      net_detail="no global IPv4 address appeared"
+      ${lib.optionalString cfg.wifi.enable ''
+      if [ "$wifi_checked" = yes ] && [ "$wifi_ok" != ok ]; then
+        net_detail="$net_detail (WiFi credential stale — re-seal pending)"
+      fi
+      ''}
+      deadline=$(( $(date +%s) + ${toString cfg.networkWaitSec} ))
+      while :; do
+        line="$(ip -o -4 addr show scope global 2>/dev/null | head -n1)"
+        if [ -n "$line" ]; then
+          net_ok=ok
+          net_detail="$line"
+          break
+        fi
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep 1
+      done
+      add_check network "$net_ok" "$net_detail" "$(( $(ms_now) - t0 ))"
+
+      ${lib.optionalString cfg.wifi.enable ''
+      # The credential has served its one purpose: drop the NetworkManager profile and the
+      # decrypted PSK now. The ESP keeps only the TPM-sealed ciphertext.
+      nmcli connection delete "$wifi_id" >/dev/null 2>&1 || true
+      rm -f "/run/NetworkManager/system-connections/$wifi_id.nmconnection"
+      shred -u "$wifi_plain" 2>/dev/null || rm -f "$wifi_plain"
+      rm -f "$state/wifi/decrypt.err" "$state/wifi/nmcli.err" \
+        "$state/wifi/$wifi_id.cred" "$state/wifi/$wifi_id.pcr-public-key.pem" \
+        "$state/wifi/$wifi_id.pcr-signature.json"
+      ''}
+
+      # ── sshd up ────────────────────────────────────────────────────────────────────────────
+      t0="$(ms_now)"
+      ssh_ok=fail
+      deadline=$(( $(date +%s) + ${toString cfg.sshdWaitSec} ))
+      while :; do
+        if systemctl is-active --quiet sshd.service; then ssh_ok=ok; break; fi
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep 1
+      done
+      add_check sshd "$ssh_ok" "$(systemctl is-active sshd.service 2>&1 | head -n1)" "$(( $(ms_now) - t0 ))"
+
+      # ── write the JSON result to the ESP ──────────────────────────────────────────────────
+      release_digest="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^image-sha256=//p' || true)"
+      case "$release_digest" in *[!0-9a-f]*|"") release_digest=unknown ;; esac
+      [ "''${#release_digest}" -eq 64 ] || release_digest=unknown
+      release_size="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^image-size=//p' || true)"
+      [ -n "$release_size" ] || release_size=0
+      init_path="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^init=//p' || true)"
 
       t0="$(ms_now)"
       esp_detail=""
@@ -304,6 +403,48 @@ in
       default = "systemctl reboot -ff --no-block";
       description = "How the self-test leaves the machine. The watchdog is the backstop.";
     };
+
+    wifi = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Bring WiFi up in the self-test from a credential the reconciler sealed from sops against
+          this self-test UKI's TPM PCR 11. Off by default: a machine with a wired NIC does not need
+          it, and the attended rescue gets its profiles from the vault instead. The credential,
+          its PCR policy public key and its signed PCR policy live on the ESP; no plaintext is
+          written anywhere persistent.
+        '';
+      };
+
+      ssid = lib.mkOption {
+        type = lib.types.str;
+        default = "CORBET";
+        description = "The one WiFi network the self-test joins.";
+      };
+
+      credentialName = lib.mkOption {
+        type = lib.types.strMatching "[A-Za-z0-9_.-]+";
+        default = "nixrescue-wifi";
+        description = ''
+          Base name of the sealed credential and of the NetworkManager profile. The reconciler's
+          seal tool writes `<name>.cred`, `<name>.pcr-public-key.pem` and
+          `<name>.pcr-signature.json` under `credentialDir`.
+        '';
+      };
+
+      credentialDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/EFI/nixrescue/wifi";
+        description = "Directory on the ESP that carries the sealed credential and its PCR policy.";
+      };
+
+      connectTimeoutSec = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 30;
+        description = "How long NetworkManager may take to activate the WiFi profile before the check fails.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -318,7 +459,7 @@ in
         DefaultDependencies = false;
       };
       wantedBy = [ "multi-user.target" ];
-      after = [ "systemd-udev-settle.service" "NetworkManager.service" ];
+      after = [ "systemd-udev-settle.service" "NetworkManager.service" "systemd-pcrphase.service" ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -378,5 +519,13 @@ in
         Unit = "nixrescue-selftest-deadline.service";
       };
     };
+
+    assertions = [
+      {
+        assertion = !cfg.wifi.enable
+          || (lib.hasPrefix "/" cfg.wifi.credentialDir && !(lib.hasInfix ".." cfg.wifi.credentialDir));
+        message = "nixrescue.selftest.wifi.credentialDir must be an absolute safe path within the ESP";
+      }
+    ];
   };
 }

@@ -48,6 +48,30 @@ pkgs.testers.nixosTest {
         kernelParamFiles = [ ukiParams ];
       };
 
+      # The signed PCR 11 policy for the exact self-test UKI this test boots. Generated on the
+      # host (systemd-measure sign needs no TPM for this) so the guest can seal its test PSK to
+      # the same measurement the production reconciler computes, then prove the real boot
+      # measurement matches by decrypting it in the self-test.
+      wifiPolicy = pkgs.runCommand "nixrescue-selftest-wifi-policy"
+        {
+          nativeBuildInputs = [ pkgs.openssl pkgs.binutils pkgs.systemd pkgs.coreutils ];
+        }
+        ''
+          set -euo pipefail
+          mkdir -p "$out"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$out/private.pem"
+          openssl rsa -pubout -in "$out/private.pem" -out "$out/public.pem"
+          measure_args=()
+          for section in linux initrd cmdline osrel uname sbat; do
+            if objcopy --dump-section ".$section=$TMPDIR/$section" ${builtUki} "$TMPDIR/discard.efi" 2>/dev/null; then
+              measure_args+=("--$section=$TMPDIR/$section")
+            fi
+          done
+          ${pkgs.systemd}/lib/systemd/systemd-measure sign "''${measure_args[@]}" --bank=sha256 \
+            --private-key="$out/private.pem" --public-key="$out/public.pem" \
+            > "$out/signature.json"
+        '';
+
       mkDisk = pkgs.runCommand "nixrescue-selftest-disk"
         {
           nativeBuildInputs = [
@@ -65,9 +89,11 @@ pkgs.testers.nixosTest {
 
           truncate -s "''${espSizeMiB}MiB" esp.img
           mkfs.vfat -F32 -n NIXRESCUE esp.img
-          mmd -i esp.img ::EFI ::EFI/BOOT ::EFI/Linux ::EFI/nixrescue
+          mmd -i esp.img ::EFI ::EFI/BOOT ::EFI/Linux ::EFI/nixrescue ::EFI/nixrescue/wifi
           mcopy -i esp.img ${builtUki} ::EFI/BOOT/BOOTX64.EFI
           mcopy -i esp.img ${builtUki} ::EFI/Linux/nixrescue.efi
+          mcopy -i esp.img ${wifiPolicy}/public.pem ::EFI/nixrescue/wifi/nixrescue-wifi.pcr-public-key.pem
+          mcopy -i esp.img ${wifiPolicy}/signature.json ::EFI/nixrescue/wifi/nixrescue-wifi.pcr-signature.json
           printf '%s' "nixrescue-a" > pointer-file
           mcopy -i esp.img pointer-file ::EFI/nixrescue/current
 
@@ -108,8 +134,17 @@ pkgs.testers.nixosTest {
           timeoutSec = 600;
           networkWaitSec = 180;
           sshdWaitSec = 180;
+          wifi = {
+            enable = true;
+            ssid = "CORBET";
+            credentialName = "nixrescue-wifi";
+            credentialDir = "/EFI/nixrescue/wifi";
+            connectTimeoutSec = 5;
+          };
         };
       };
+
+      environment.systemPackages = [ pkgs.systemd ];
 
       documentation.enable = false;
       documentation.nixos.enable = false;
@@ -120,9 +155,41 @@ pkgs.testers.nixosTest {
       virtualisation.fileSystems = lib.mkForce { };
       virtualisation.memorySize = 3072;
       virtualisation.cores = 2;
+      virtualisation.tpm.enable = true;
       # A guest reset ENDS the VM: that is how this test proves the self-test rebooted.
       virtualisation.qemu.options = [ "-no-reboot" ];
       systemd.services.register-nix-paths.enable = false;
+
+      # The ESP has no credential before this boot. Seal the test PSK to the SAME signed PCR 11
+      # policy the production reconciler writes, so the self-test's normal Load path really
+      # decrypts under the measured boot. The test PSK is random and lives in /run only.
+      systemd.services.nixrescue-test-wifi-seal = {
+        description = "test: seal the self-test WiFi credential against the booted UKI";
+        wantedBy = [ "multi-user.target" ];
+        before = [ "nixrescue-selftest.service" ];
+        after = [ "systemd-pcrphase.service" ];
+        unitConfig.ConditionKernelCommandLine = "nixrescue.selftest";
+        serviceConfig = {
+          Type = "oneshot";
+        };
+        script = ''
+          set -euo pipefail
+          mountpoint=/run/test-wifi-esp
+          mkdir -p "$mountpoint"
+          mount -o rw /dev/vda1 "$mountpoint"
+          mkdir -p "$mountpoint/EFI/nixrescue/wifi"
+          head -c 24 /dev/urandom | base64 > /run/test-wifi.psk
+          creds="$(dirname "$(readlink -f /run/current-system/sw/bin/systemctl)")/systemd-creds"
+          "$creds" encrypt --with-key=tpm2-with-public-key --tpm2-device=auto \
+            --tpm2-public-key="$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.pcr-public-key.pem" --tpm2-public-key-pcrs=11 \
+            --tpm2-signature="$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.pcr-signature.json" --name=nixrescue-wifi \
+            /run/test-wifi.psk "$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.cred"
+          chmod 0600 "$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.cred"
+          sync
+          umount "$mountpoint"
+          shred -u /run/test-wifi.psk
+        '';
+      };
 
       system.build.testDisk = mkDisk;
     };
@@ -164,7 +231,7 @@ pkgs.testers.nixosTest {
       assert data["slot"]["label"] == "nixrescue-a", data
       assert data["slot"]["mode"] == "RAM copy", data
       assert data["passed"] is True, data
-      for name in ("slot_resolution", "ram_copy", "drivers", "block_devices", "network", "sshd", "esp_write"):
+      for name in ("slot_resolution", "ram_copy", "drivers", "block_devices", "wifi_credential", "network", "sshd", "esp_write"):
           assert name in data["checks"], (name, data)
           assert data["checks"][name]["ok"] is True, (name, data)
           assert isinstance(data["checks"][name]["ms"], int), (name, data)

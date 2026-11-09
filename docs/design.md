@@ -130,6 +130,22 @@ identity and never decrypts a vault or disk. Every useful data container still r
 operator's passphrase. Its runtime producer is shared across planes through
 `nixboot.lib.mkTpmSshCredential`; no rescue derivation generates or contains a device identity.
 
+## Self-test WiFi credential
+
+The unattended self-test (C) runs without a vault passphrase, so it cannot import the WiFi profiles
+the vault carries. On a machine without a wired NIC, the reconciler seals one home SSID's PSK from
+the same sops bundle against the installed self-test UKI's TPM PCR 11 with a signed PCR policy, and
+writes only the ciphertext, the policy public key and the signed policy to the ESP. The self-test
+decrypts it into tmpfs, hands it to NetworkManager through a 0600 profile in `/run`, checks the
+network, then deletes the profile and shreds the plaintext. sops remains the only source of truth;
+the sealed credential is a derived delivery copy.
+
+A rescue update changes PCR 11, so the reconciler regenerates the signed policy and re-seals; until
+it does, the self-test reports `WiFi credential stale — re-seal pending` instead of a generic
+network failure. A persisted TPM canary makes the reconciler notice a cleared TPM, and the seal is
+idempotent when nothing changed. A signed policy (not a fixed PCR set) is used so a routine rescue
+update only needs the new UKI's measurement signed, not the PSK re-sealed by hand.
+
 ## Firmware: curated, not the whole redistributable set
 
 `hardware.enableRedistributableFirmware = true` hands the kernel the entire upstream

@@ -51,6 +51,15 @@ let
   stResultsDir = if selfTestEnabled then (selfTest.resultsDir or "/EFI/nixrescue/selftest") else "/EFI/nixrescue/selftest";
   stTimeoutSec = if selfTestEnabled then (selfTest.timeoutSec or 180) else 180;
   stVm = if selfTestEnabled then (selfTest.vmTest or null) else null;
+  stWifi = if selfTestEnabled then (selfTest.wifi or null) else null;
+  stWifiEnabled = stWifi != null;
+  stWifiSopsFile = if stWifiEnabled then (stWifi.sopsFile or null) else null;
+  stWifiPcrKeyFile = if stWifiEnabled then (stWifi.pcrKeyFile or null) else null;
+  stWifiPcrPublicKey = if stWifiEnabled then (stWifi.pcrPublicKey or null) else null;
+  stWifiSopsAgeKeyFile = if stWifiEnabled then (stWifi.sopsAgeKeyFile or "") else "";
+  stWifiSsid = if stWifiEnabled then (stWifi.ssid or "CORBET") else "CORBET";
+  stWifiCredentialName = if stWifiEnabled then (stWifi.credentialName or "nixrescue-wifi") else "nixrescue-wifi";
+  stWifiCredentialDir = if stWifiEnabled then (stWifi.credentialDir or "/EFI/nixrescue/wifi") else "/EFI/nixrescue/wifi";
   # Only an atomic medium has an INACTIVE slot a boot test can gate publication on. An in-place
   # medium still runs B after the write and records the result, but nothing in front of it exists to
   # gate: the one slot can only hold one release.
@@ -82,6 +91,12 @@ assert lib.assertMsg
 assert (!signEnabled) || (dbKey != null && dbCert != null);
 assert lib.assertMsg (!selfTestEnabled || (builtins.match "[A-Za-z0-9._-]+\\.efi" stEntryId) != null)
   "nixrescue.mkReconciler: selfTest.entryId must be a plain .efi file name";
+assert lib.assertMsg (!stWifiEnabled || (stWifiSopsFile != null && stWifiPcrKeyFile != null && stWifiPcrPublicKey != null))
+  "nixrescue.mkReconciler: selfTest.wifi requires sopsFile, pcrKeyFile and pcrPublicKey";
+assert lib.assertMsg (!stWifiEnabled || (builtins.match "[A-Za-z0-9_.-]+" stWifiCredentialName) != null)
+  "nixrescue.mkReconciler: selfTest.wifi.credentialName must be a plain file name";
+assert lib.assertMsg (!stWifiEnabled || (lib.hasPrefix "/" stWifiCredentialDir && !(lib.hasInfix ".." stWifiCredentialDir)))
+  "nixrescue.mkReconciler: selfTest.wifi.credentialDir must be an absolute safe path within the ESP";
 # selfTest.vmTest is allowed in BOTH modes: on atomic slots it gates publication, on the single
 # in-place slot it is recorded evidence for the only release that medium can hold.
 
@@ -1137,6 +1152,204 @@ let
     '';
   };
 
+  # Refresh the sealed WiFi credential the self-test consumes. sops is the only source of truth:
+  # the PSK and the PCR policy key are read from the encrypted bundle at run time, never stored
+  # decrypted. The TPM-sealed credential is a derived delivery copy bound to the installed
+  # self-test UKI's PCR 11 through a signed PCR policy, so an unchanged UKI keeps working across
+  # reboots without touching sops; a changed UKI (or a cleared TPM) is re-sealed here and an
+  # unrefreshed one is reported by the self-test as "WiFi credential stale — re-seal pending".
+  wifiTool = if !stWifiEnabled then null else pkgs.writeShellApplication {
+    name = "nixrescue-wifi-seal-${name}";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.gnugrep
+      pkgs.gnused
+      pkgs.jq
+      pkgs.sops
+      pkgs.openssl
+      pkgs.systemd
+      pkgs.binutils
+      pkgs.util-linux
+      pkgs.diffutils
+    ];
+    text = ''
+      set -euo pipefail
+      umask 077
+
+      esp=${escape espMountPoint}
+      credential_name=${escape stWifiCredentialName}
+      credential_dir=${escape stWifiCredentialDir}
+      ssid=${escape stWifiSsid}
+      sops_file=${escape (toString stWifiSopsFile)}
+      pcr_key_file=${escape (toString stWifiPcrKeyFile)}
+      public_key=${escape (toString stWifiPcrPublicKey)}
+      age_key=${escape stWifiSopsAgeKeyFile}
+      measure=${escape "${pkgs.systemd}/lib/systemd/systemd-measure"}
+
+      work="$(mktemp -d /run/nixrescue-wifi-seal.XXXXXX)"
+      cleanup() {
+        find "$work" -type f -exec shred -u {} \; 2>/dev/null || true
+        rm -rf "$work"
+      }
+      trap cleanup EXIT
+
+      [ -d "$esp" ] || { echo "nixrescue-wifi-seal-${name}: ESP mount $esp is absent" >&2; exit 1; }
+      [ -r "$public_key" ] || { echo "nixrescue-wifi-seal-${name}: PCR policy public key $public_key is absent" >&2; exit 1; }
+      [ -r "$sops_file" ] || { echo "nixrescue-wifi-seal-${name}: sops bundle $sops_file is absent" >&2; exit 1; }
+      [ -r "$pcr_key_file" ] || { echo "nixrescue-wifi-seal-${name}: PCR policy key bundle $pcr_key_file is absent" >&2; exit 1; }
+      if [ -n "$age_key" ]; then
+        export SOPS_AGE_KEY_FILE="$age_key"
+      fi
+
+      # The file the one-shot entry actually boots. No entry means the release already passed C
+      # (the arm tool removed it); there is nothing to seal for.
+      uki="$esp/EFI/Linux/${stEntryId}"
+      if [ ! -r "$uki" ]; then
+        echo "nixrescue-wifi-seal-${name}: no self-test UKI is installed; nothing to seal"
+        exit 0
+      fi
+
+      credential="$esp$credential_dir/$credential_name.cred"
+      signature="$esp$credential_dir/$credential_name.pcr-signature.json"
+      public_dest="$esp$credential_dir/$credential_name.pcr-public-key.pem"
+      state_file="$esp$credential_dir/$credential_name.seal.json"
+
+      # TPM health and state detector. The canary is PERSISTED: a cleared TPM makes the old
+      # ciphertext undecryptable, and a changed main UKI changes the fixed PCR 11 it was sealed
+      # against. Both mean "re-seal now". A fresh canary would always decrypt right after being
+      # sealed and would not notice a TPM clear, so it must survive across runs.
+      canary="$esp$credential_dir/$credential_name.canary.cred"
+      canary_ok=no
+      if [ -s "$canary" ] \
+        && systemd-creds decrypt --tpm2-device=auto --name="$credential_name-canary" \
+          "$canary" "$work/canary.out" 2>/dev/null \
+        && [ "$(cat "$work/canary.out")" = "nixrescue-wifi-canary-v1" ]; then
+        canary_ok=yes
+      fi
+
+      uki_sha="$(sha256sum "$uki" | cut -d' ' -f1)"
+      public_sha="$(sha256sum "$public_key" | cut -d' ' -f1)"
+      unchanged=no
+      if [ "$canary_ok" = yes ] && [ -r "$state_file" ] && [ -s "$credential" ] && [ -s "$signature" ] \
+        && [ "$(jq -r '.schema // empty' "$state_file" 2>/dev/null)" = "nixrescue-wifi-seal-v1" ] \
+        && [ "$(jq -r '.selftest_uki_sha256 // empty' "$state_file" 2>/dev/null)" = "$uki_sha" ] \
+        && [ "$(jq -r '.pcr_public_key_sha256 // empty' "$state_file" 2>/dev/null)" = "$public_sha" ] \
+        && [ "$(jq -r '.signature_sha256 // empty' "$state_file" 2>/dev/null)" = "$(sha256sum "$signature" | cut -d' ' -f1)" ]; then
+        unchanged=yes
+      fi
+      if [ "$unchanged" = yes ]; then
+        echo "nixrescue-wifi-seal-${name}: the sealed credential already matches the installed self-test UKI; unchanged"
+        exit 0
+      fi
+
+      # The UKI's measured sections. systemd-measure hashes exactly these the same way
+      # systemd-stub does at boot; the QEMU swtpm test proves the calculated PCR 11 against a real
+      # boot of this UKI, so a wrong extraction here cannot silently pass.
+      measure_args=()
+      for section in linux initrd cmdline osrel uname sbat; do
+        if objcopy --dump-section ".$section=$work/$section" "$uki" "$work/discard.efi" 2>/dev/null; then
+          measure_args+=("--$section=$work/$section")
+        fi
+      done
+      [ "''${#measure_args[@]}" -gt 0 ] || { echo "nixrescue-wifi-seal-${name}: the self-test UKI exports no measurable sections" >&2; exit 1; }
+      "$measure" calculate "''${measure_args[@]}" --bank=sha256 > "$work/measure.txt"
+      mapfile -t pcr_values < <(sed -n 's/^11:sha256=//p' "$work/measure.txt")
+      [ "''${#pcr_values[@]}" -eq 4 ] || { echo "nixrescue-wifi-seal-${name}: unexpected PCR 11 calculate output" >&2; exit 1; }
+
+      # The PCR policy signing key lives (encrypted) in its own sops file, never in the rescue
+      # bundle the image carries. The public key in the repository is the trust anchor the
+      # self-test verifies against; deriving it here and comparing catches a mismatched sops key
+      # before anything is written.
+      sops --decrypt --output-type json "$pcr_key_file" 2>/dev/null \
+        | jq -r '.wifi_pcr_private_key // empty' > "$work/pcr.key"
+      [ -s "$work/pcr.key" ] || { echo "nixrescue-wifi-seal-${name}: $pcr_key_file carries no wifi_pcr_private_key" >&2; exit 1; }
+      openssl pkey -in "$work/pcr.key" -pubout -out "$work/public.derived.pem" 2>/dev/null
+      cmp -s "$work/public.derived.pem" "$public_key" || {
+        echo "nixrescue-wifi-seal-${name}: the sops PCR key does not match $public_key" >&2
+        exit 1
+      }
+      "$measure" sign "''${measure_args[@]}" --bank=sha256 \
+        --private-key="$work/pcr.key" --public-key="$public_key" > "$work/signature.json"
+
+      # The PSK is read through a pipe from the same bundle and written only to the tmpfs work
+      # directory for systemd-creds. It is never echoed and never lands on a persistent filesystem.
+      psk="$(sops --decrypt --output-type json --extract '["wifi"]' "$sops_file" \
+        | jq -r --arg ssid "$ssid" '.[] | select(.ssid == $ssid) | .psk')"
+      case "$psk" in
+        ""|*[![:print:]]*)
+          echo "nixrescue-wifi-seal-${name}: the sops bundle carries no usable PSK for SSID $ssid" >&2
+          exit 1
+          ;;
+      esac
+      printf '%s' "$psk" > "$work/psk"
+      unset psk
+
+      systemd-creds encrypt --with-key=tpm2-with-public-key --tpm2-device=auto \
+        --tpm2-public-key="$public_key" --tpm2-public-key-pcrs=11 \
+        --tpm2-signature="$work/signature.json" --name="$credential_name" \
+        "$work/psk" "$work/credential.new"
+      chmod 0600 "$work/credential.new"
+
+      # Negative binding check on the running main: the rescue UKI's signature must not unseal
+      # this credential under the main system's PCR 11. A success here would mean the credential
+      # is not actually bound to the self-test measurement, which is worse than a stale seal.
+      if systemd-creds decrypt --tpm2-device=auto --name="$credential_name" \
+          --tpm2-public-key="$public_key" --tpm2-signature="$work/signature.json" \
+          "$work/credential.new" "$work/decrypted-on-main" >/dev/null 2>&1; then
+        echo "nixrescue-wifi-seal-${name}: the sealed credential decrypts under the running main system; refusing it" >&2
+        exit 1
+      fi
+
+      signature_sha="$(sha256sum "$work/signature.json" | cut -d' ' -f1)"
+      jq -n \
+        --arg schema "nixrescue-wifi-seal-v1" \
+        --arg credential "$credential_name" \
+        --arg ssid "$ssid" \
+        --arg uki "$uki" \
+        --arg uki_sha "$uki_sha" \
+        --arg public_sha "$public_sha" \
+        --arg signature_sha "$signature_sha" \
+        --arg sealed_at "$(date -u +%FT%TZ)" \
+        --arg initrd "''${pcr_values[0]}" \
+        --arg leave "''${pcr_values[1]}" \
+        --arg sysinit "''${pcr_values[2]}" \
+        --arg ready "''${pcr_values[3]}" \
+        '{schema: $schema, credential: $credential, ssid: $ssid, selftest_uki: $uki,
+          selftest_uki_sha256: $uki_sha, pcr_bank: "sha256", pcr_index: 11,
+          pcr11: {enter_initrd: $initrd, leave_initrd: $leave, sysinit: $sysinit, ready: $ready},
+          pcr_public_key_sha256: $public_sha, signature_sha256: $signature_sha, sealed_at: $sealed_at}' \
+        > "$work/state.json"
+
+      # A fresh canary for the next run, sealed to the current main PCR 11 with the TPM alone.
+      printf 'nixrescue-wifi-canary-v1' > "$work/canary.plain"
+      systemd-creds encrypt --with-key=tpm2 --tpm2-device=auto --tpm2-pcrs=11 \
+        --name="$credential_name-canary" "$work/canary.plain" "$work/canary.cred"
+      systemd-creds decrypt --tpm2-device=auto --name="$credential_name-canary" \
+        "$work/canary.cred" "$work/canary.check" 2>/dev/null
+      cmp -s "$work/canary.plain" "$work/canary.check" || {
+        echo "nixrescue-wifi-seal-${name}: the fresh TPM canary did not decrypt" >&2
+        exit 1
+      }
+
+      install -d -m 0755 "$esp$credential_dir"
+      install -m 0600 "$work/credential.new" "$credential.new"
+      install -m 0600 "$work/canary.cred" "$canary.new"
+      install -m 0644 "$work/signature.json" "$signature.new"
+      install -m 0644 "$public_key" "$public_dest.new"
+      install -m 0644 "$work/state.json" "$state_file.new"
+      sync -f "$credential.new" "$signature.new" "$public_dest.new" "$state_file.new" 2>/dev/null || true
+      mv -f "$credential.new" "$credential"
+      mv -f "$canary.new" "$canary"
+      mv -f "$signature.new" "$signature"
+      mv -f "$public_dest.new" "$public_dest"
+      mv -f "$state_file.new" "$state_file"
+      sync -f "$esp$credential_dir" 2>/dev/null || true
+
+      echo "nixrescue-wifi-seal-${name}: sealed the $ssid credential for the installed self-test UKI (PCR 11 ready=''${pcr_values[3]})"
+      echo "nixrescue-wifi-seal-${name}: credential=$credential signature=$signature public_key=$public_dest"
+    '';
+  };
+
   maintainTool = pkgs.writeShellApplication {
     name = "nixrescue-maintain-${name}";
     runtimeInputs = [ pkgs.coreutils ];
@@ -1146,6 +1359,7 @@ let
       ${reconciler}/bin/nixrescue-reconcile-${name} "$@"
       ${lib.optionalString (stVm != null) "${vmTool}/bin/nixrescue-selftest-vm-${name}"}
       ${lib.optionalString selfTestEnabled "${armTool}/bin/nixrescue-selftest-arm-${name}"}
+      ${lib.optionalString stWifiEnabled "${wifiTool}/bin/nixrescue-wifi-seal-${name}"}
     '';
   };
 
@@ -1159,6 +1373,7 @@ let
       set -euo pipefail
       ${lib.optionalString selfTestEnabled "${recordTool}/bin/nixrescue-selftest-record-${name}"}
       ${lib.optionalString selfTestEnabled "${armTool}/bin/nixrescue-selftest-arm-${name}"}
+      ${lib.optionalString stWifiEnabled "${wifiTool}/bin/nixrescue-wifi-seal-${name}"}
     '';
   };
 in
@@ -1172,6 +1387,7 @@ reconciler // {
         maintain = maintainTool;
         boot = bootTool;
         vm = vmTool;
+        wifi = if stWifiEnabled then wifiTool else null;
       }
       else null;
   };

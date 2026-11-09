@@ -9,8 +9,16 @@ let
     printf '%064d\n' 0 > "$out/image-sha256"
     printf '1\n' > "$out/image-size"
   '';
-  r = mkReconciler {
-    inherit pkgs;
+  fakeSops = pkgs.writeText "nixrescue-fake-sops.yaml" ''
+    wifi:
+      - ssid: CORBET
+        psk: test-only
+    wifi_pcr_private_key: test-only
+  '';
+  fakePcrKey = pkgs.writeText "nixrescue-fake-pcr-key.enc.yaml" "wifi_pcr_private_key: test-only";
+  fakePublicKey = pkgs.writeText "nixrescue-fake-pcr-public-key.pem" "not-a-real-key";
+  mk = selfTest: mkReconciler {
+    inherit pkgs selfTest;
     name = "tools-check";
     release = fakeRelease;
     slots = [
@@ -18,15 +26,32 @@ let
       "/dev/disk/by-partlabel/nixrescue-b"
       "/dev/disk/by-partlabel/nixrescue-c"
     ];
-    selfTest = {
-      vmTest = { command = "${pkgs.coreutils}/bin/true"; };
+  };
+  r = mk {
+    vmTest = { command = "${pkgs.coreutils}/bin/true"; };
+  };
+  rw = mk {
+    vmTest = { command = "${pkgs.coreutils}/bin/true"; };
+    wifi = {
+      sopsFile = fakeSops;
+      pcrKeyFile = fakePcrKey;
+      pcrPublicKey = fakePublicKey;
+      sopsAgeKeyFile = "/run/does-not-exist/age.key";
     };
   };
+  checkTools = tools: pkgs.runCommand "nixrescue-selftest-tools" { } ''
+    for package in ${builtins.concatStringsSep " " tools}; do
+      test -n "$(ls "$package/bin")"
+      test -x "$package/bin/$(ls "$package/bin" | head -n1)"
+    done
+    touch "$out"
+  '';
 in
-pkgs.runCommand "nixrescue-selftest-tools" { } ''
-  for package in ${r.passthru.selfTest.record} ${r.passthru.selfTest.arm} ${r.passthru.selfTest.maintain} ${r.passthru.selfTest.boot} ${r.passthru.selfTest.vm}; do
-    test -n "$(ls "$package/bin")"
-    test -x "$package/bin/$(ls "$package/bin" | head -n1)"
-  done
-  touch "$out"
-''
+checkTools [
+  r.passthru.selfTest.record
+  r.passthru.selfTest.arm
+  r.passthru.selfTest.maintain
+  r.passthru.selfTest.boot
+  r.passthru.selfTest.vm
+  rw.passthru.selfTest.wifi
+]

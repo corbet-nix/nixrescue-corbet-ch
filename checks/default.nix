@@ -66,6 +66,13 @@
     inherit pkgs lib nixpkgs nixrescueModule overlayStoreModule selftestModule mkUki;
   };
 
+  # The TPM seal/unseal contract of the self-test WiFi credential on swtpm: the signed PCR 11
+  # policy works; a signature for a different image, a credential sealed for that image, and a
+  # foreign policy key all fail.
+  selftest-wifi-seal = import ./selftest-wifi-seal.nix {
+    inherit pkgs lib;
+  };
+
   # Building writeShellApplication runs shellcheck over the complete generated actuator.
   # Fake paths are sufficient here: runtime media behavior is covered by the UEFI VM, while
   # this boundary catches quoting and Bash-generation failures before a host can import it.

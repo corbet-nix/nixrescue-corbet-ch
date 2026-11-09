@@ -56,6 +56,12 @@ console working. NixOS initrd-SSH hosts maintain it through nixboot; other Linux
 hosts use `nixboot.lib.mkTpmSshCredential`. TPM is never an unlock path for a vault or another data
 container.
 
+The unattended self-test (C) may additionally consume one WiFi PSK sealed by the reconciler to the
+installed self-test UKI's TPM PCR 11 (`nixrescue.selftest.wifi`). Sops remains the only source of
+truth; the sealed credential is a derived delivery copy, refreshed whenever the UKI or TPM state
+changes. An unrefreshed seal is expected after an update and is reported by the self-test as
+`WiFi credential stale — re-seal pending`, never as a generic network failure.
+
 ## Quickstart
 
 ```nix
