@@ -54,18 +54,22 @@ pkgs.testers.nixosTest {
       # measurement matches by decrypting it in the self-test.
       wifiPolicy = pkgs.runCommand "nixrescue-selftest-wifi-policy"
         {
-          nativeBuildInputs = [ pkgs.openssl pkgs.binutils pkgs.systemd pkgs.coreutils ];
+          nativeBuildInputs = [ pkgs.openssl pkgs.binutils pkgs.systemd pkgs.coreutils pkgs.jq ];
         }
         ''
           set -euo pipefail
           mkdir -p "$out"
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$out/private.pem"
           openssl rsa -pubout -in "$out/private.pem" -out "$out/public.pem"
+          # The same extraction as the production seal (lib/mkReconciler.nix): every section
+          # systemd-stub measures, taken from the PE header.
+          uki_sections="$(objdump -h ${builtUki} | sed -n 's/^ *[0-9][0-9]* \(\.[^ ]*\) .*/\1/p')"
           measure_args=()
-          for section in linux initrd cmdline osrel uname sbat; do
-            if objcopy --dump-section ".$section=$TMPDIR/$section" ${builtUki} "$TMPDIR/discard.efi" 2>/dev/null; then
-              measure_args+=("--$section=$TMPDIR/$section")
-            fi
+          for section in linux osrel cmdline initrd ucode splash dtb uname sbat pcrpkey; do
+            grep -qxF -- ".$section" <<< "$uki_sections" || continue
+            objcopy --dump-section ".$section=$TMPDIR/$section" ${builtUki} "$TMPDIR/discard.efi"
+            test -e "$TMPDIR/$section"
+            measure_args+=("--$section=$TMPDIR/$section")
           done
           ${pkgs.systemd}/lib/systemd/systemd-measure sign "''${measure_args[@]}" --bank=sha256 \
             --phase=enter-initrd:leave-initrd:sysinit:ready \
@@ -73,6 +77,23 @@ pkgs.testers.nixosTest {
             > "$out/signature.json"
           ${pkgs.systemd}/lib/systemd/systemd-measure calculate "''${measure_args[@]}" --bank=sha256 \
             > "$out/measure.txt"
+
+          # The second boot's negative: a consistent seal whose prediction stops one phase short
+          # (signature and seal record both say the ready value is the sysinit one), the shape of
+          # the 2026-11-10 hardware failure. The boot measures the real ready value, so the
+          # self-test must classify it as a PCR policy mismatch, not as a stale seal.
+          ${pkgs.systemd}/lib/systemd/systemd-measure sign "''${measure_args[@]}" --bank=sha256 \
+            --phase=enter-initrd:leave-initrd:sysinit \
+            --private-key="$out/private.pem" --public-key="$out/public.pem" \
+            > "$out/signature-short.json"
+          mapfile -t pcr < <(sed -n 's/^11:sha256=//p' "$out/measure.txt")
+          test "''${#pcr[@]}" -eq 4
+          jq -n --arg uki "$(sha256sum ${builtUki} | cut -d' ' -f1)" \
+            --arg i "''${pcr[0]}" --arg l "''${pcr[1]}" --arg s "''${pcr[2]}" \
+            '{schema: "nixrescue-wifi-seal-v1", credential: "nixrescue-wifi", selftest_uki_sha256: $uki,
+              pcr_bank: "sha256", pcr_index: 11,
+              pcr11: {enter_initrd: $i, leave_initrd: $l, sysinit: $s, ready: $s}}' > "$out/seal-short.json"
+          printf '%s' "''${pcr[3]}" > "$out/expected-ready"
         '';
 
       mkDisk = pkgs.runCommand "nixrescue-selftest-disk"
@@ -160,6 +181,10 @@ pkgs.testers.nixosTest {
       virtualisation.memorySize = 3072;
       virtualisation.cores = 2;
       virtualisation.tpm.enable = true;
+      # Only the TCG-enabled firmware gives systemd-stub a TPM to measure the UKI into PCR 11;
+      # nixpkgs' default OVMF is built without it and leaves PCR 11 at zero, which is how the
+      # missing boot-phase measurements went unseen until real hardware (2026-11-10).
+      virtualisation.efi.OVMF = pkgs.OVMFFull.fd;
       # A guest reset ENDS the VM: that is how this test proves the self-test rebooted.
       virtualisation.qemu.options = [ "-no-reboot" ];
       systemd.services.register-nix-paths.enable = false;
@@ -196,6 +221,13 @@ pkgs.testers.nixosTest {
             --tpm2-signature="$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.pcr-signature.json" --name=nixrescue-wifi \
             /run/test-wifi.psk "$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.cred"
           chmod 0600 "$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.cred"
+          # Diagnostics for the console log: the same decrypt the self-test runs, at debug level.
+          SYSTEMD_LOG_LEVEL=debug "$creds" decrypt --tpm2-device=auto \
+            --tpm2-public-key="$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.pcr-public-key.pem" \
+            --tpm2-signature="$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.pcr-signature.json" --name=nixrescue-wifi \
+            "$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.cred" /run/test-wifi.dbg > /run/test-wifi.dbg.log 2>&1 || true
+          grep -v -E '^(WARNING|ERROR):esys' /run/test-wifi.dbg.log > "$mountpoint/EFI/nixrescue/wifi/test-decrypt-debug.txt" || true
+          rm -f /run/test-wifi.dbg /run/test-wifi.dbg.log
           sync
           umount "$mountpoint"
           shred -u /run/test-wifi.psk
@@ -203,6 +235,7 @@ pkgs.testers.nixosTest {
       };
 
       system.build.testDisk = mkDisk;
+      system.build.testWifiPolicy = wifiPolicy;
     };
 
   testScript =
@@ -237,34 +270,70 @@ pkgs.testers.nixosTest {
           text=True,
       )
       assert result.returncode == 0, f"no self-test JSON on the ESP: {result.stderr}"
-      for name in ("test-measure.txt", "test-actual.txt"):
+      actual = subprocess.run(
+          ["${pkgs.mtools}/bin/mtype", "-i", f"{disk}@@{esp_offset}",
+           "::EFI/nixrescue/wifi/test-actual.txt"],
+          capture_output=True, text=True,
+      ).stdout.strip().lower()
+      expected = open("${nodes.machine.system.build.testWifiPolicy}/expected-ready").read().strip().lower()
+      print(f"PCR11 after systemd-pcrphase: actual={actual} expected ready={expected}")
+      # The measured boot reaches exactly the value the seal predicts: systemd-stub measured the
+      # UKI's sections and the pcrphase barriers measured enter-initrd, leave-initrd, sysinit and
+      # ready. This is the property real hardware depends on.
+      assert actual == expected, (actual, expected)
+      def show_debug(label):
           got = subprocess.run(
               ["${pkgs.mtools}/bin/mtype", "-i", f"{disk}@@{esp_offset}",
-               f"::EFI/nixrescue/wifi/{name}"],
+               "::EFI/nixrescue/wifi/test-decrypt-debug.txt"],
               capture_output=True, text=True,
           )
-          print(f"PCR11 {name}:", got.stdout.strip() or got.stderr.strip())
+          for line in (got.stdout or got.stderr).splitlines()[-25:]:
+              print(f"{label} decrypt debug: {line}")
+      show_debug("first boot")
       data = json.loads(result.stdout)
       assert data["release"] == digest, data
       assert data["slot"]["label"] == "nixrescue-a", data
       assert data["slot"]["mode"] == "RAM copy", data
-      # swtpm does not extend PCR 11 (the actual file is all zeroes in this VM), so the
-      # credential sealed for the host-computed UKI measurement cannot unseal here. That is
-      # the amendment's EXPECTED stale state, not a crash: the self-test must report the exact
-      # phrase and still finish its other checks over the wired NIC. The successful unseal
-      # under a matching measurement is the separate swtpm seal test; the real laptop is the
-      # live proof.
-      assert data["passed"] is False, data
-      for name in ("slot_resolution", "ram_copy", "drivers", "block_devices", "network", "sshd", "esp_write"):
+      # The credential sealed to the host-computed policy unseals under the real measurement; the
+      # VM has no WiFi interface, so the network check passes over the wired NIC.
+      for name in ("slot_resolution", "ram_copy", "drivers", "block_devices", "wifi_credential", "network", "sshd", "esp_write"):
           assert name in data["checks"], (name, data)
           assert data["checks"][name]["ok"] is True, (name, data)
           assert isinstance(data["checks"][name]["ms"], int), (name, data)
-      wifi = data["checks"].get("wifi_credential")
-      assert wifi is not None, data
-      assert wifi["ok"] is False, data
-      assert "WiFi credential stale — re-seal pending" in wifi["detail"], wifi
-      assert isinstance(wifi["ms"], int), wifi
+      assert "unsealed ESP:" in data["checks"]["wifi_credential"]["detail"], data
+      assert data["passed"] is True, data
       assert data["duration_ms"] >= 0, data
       print("self-test JSON verified on the host:", json.dumps(data)[:400])
+
+      with subtest("a prediction the boot does not meet is a PCR policy mismatch, not a stale seal"):
+          for src, dst in (("signature-short.json", "nixrescue-wifi.pcr-signature.json"),
+                           ("seal-short.json", "nixrescue-wifi.seal.json")):
+              subprocess.run(
+                  ["${pkgs.mtools}/bin/mcopy", "-o", "-i", f"{disk}@@{esp_offset}",
+                   f"${nodes.machine.system.build.testWifiPolicy}/{src}", f"::EFI/nixrescue/wifi/{dst}"],
+                  check=True,
+              )
+          machine.start()
+          machine.wait_for_shutdown()
+          result = subprocess.run(
+              ["${pkgs.mtools}/bin/mtype", "-i", f"{disk}@@{esp_offset}",
+               f"::EFI/nixrescue/selftest/{digest}.json"],
+              capture_output=True, text=True,
+          )
+          assert result.returncode == 0, f"no self-test JSON after the second boot: {result.stderr}"
+          show_debug("second boot")
+          data = json.loads(result.stdout)
+          wifi = data["checks"]["wifi_credential"]
+          print("second boot wifi_credential:", wifi)
+          assert wifi["ok"] is False, data
+          assert "[pcr-policy-mismatch]" in wifi["detail"], wifi
+          assert "stale" not in wifi["detail"], wifi
+          assert f"PCR11={expected}" in wifi["detail"], wifi
+          # The errno text of this failure differs by systemd release (ENXIO in 261.0, ENOSTR in
+          # 261.2); the class comes from systemd's debug message, so only the prefix is asserted.
+          assert "Failed to unseal secret using TPM2" in wifi["detail"], wifi
+          assert "equals sealed phase: none" in wifi["detail"], wifi
+          assert data["checks"]["network"]["ok"] is True, data
+          assert data["passed"] is False, data
     '';
 }

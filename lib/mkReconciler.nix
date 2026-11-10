@@ -1282,16 +1282,28 @@ let
         exit 0
       fi
 
-      # The UKI's measured sections. systemd-measure hashes exactly these the same way
-      # systemd-stub does at boot; the QEMU swtpm test proves the calculated PCR 11 against a real
-      # boot of this UKI, so a wrong extraction here cannot silently pass.
-      measure_args=()
-      for section in linux initrd cmdline osrel uname sbat; do
-        if objcopy --dump-section ".$section=$work/$section" "$uki" "$work/discard.efi" 2>/dev/null; then
-          measure_args+=("--$section=$work/$section")
+      # The UKI's measured sections. systemd-stub measures every unified section it finds except
+      # .pcrsig; systemd-measure hashes them the same way. The list comes from the PE header
+      # because objcopy --dump-section exits 0 for an absent section. A multi-profile or
+      # auto-selected section is measured by a choice made at boot that this calculation cannot
+      # know: such a UKI is refused rather than sealed to a policy that can never match. The
+      # QEMU self-test VM boots the built UKI through TPM-enabled OVMF and must unseal, so a
+      # wrong calculation here cannot silently pass.
+      uki_sections="$(objdump -h "$uki" | sed -n 's/^ *[0-9][0-9]* \(\.[^ ]*\) .*/\1/p')"
+      for section in .profile .dtbauto .hwids .efifw; do
+        if grep -qxF -- "$section" <<< "$uki_sections"; then
+          echo "nixrescue-wifi-seal-${name}: the self-test UKI carries $section, whose PCR 11 measurement depends on a boot-time choice; refusing to seal" >&2
+          exit 1
         fi
       done
-      [ "''${#measure_args[@]}" -gt 0 ] || { echo "nixrescue-wifi-seal-${name}: the self-test UKI exports no measurable sections" >&2; exit 1; }
+      measure_args=()
+      for section in linux osrel cmdline initrd ucode splash dtb uname sbat pcrpkey; do
+        grep -qxF -- ".$section" <<< "$uki_sections" || continue
+        objcopy --dump-section ".$section=$work/$section" "$uki" "$work/discard.efi" 2>/dev/null || true
+        [ -e "$work/$section" ] || { echo "nixrescue-wifi-seal-${name}: could not extract .$section from the self-test UKI" >&2; exit 1; }
+        measure_args+=("--$section=$work/$section")
+      done
+      [ -e "$work/linux" ] || { echo "nixrescue-wifi-seal-${name}: the self-test UKI has no .linux section" >&2; exit 1; }
       "$measure" calculate "''${measure_args[@]}" --bank=sha256 > "$work/measure.txt"
       mapfile -t pcr_values < <(sed -n 's/^11:sha256=//p' "$work/measure.txt")
       [ "''${#pcr_values[@]}" -eq 4 ] || { echo "nixrescue-wifi-seal-${name}: unexpected PCR 11 calculate output" >&2; exit 1; }
@@ -1310,7 +1322,8 @@ let
       }
       # Sign the ready phase only: the self-test service waits for systemd-pcrphase.service, so
       # the PCR 11 it decrypts under is exactly this phase. A single-entry signature makes the
-      # encrypt/decrypt policy unambiguous.
+      # encrypt/decrypt policy unambiguous. The rescue measures these phases because
+      # nixrescue.selftest.wifi enables the systemd-pcrphase barriers in stage 1 and stage 2.
       "$measure" sign "''${measure_args[@]}" --bank=sha256 \
         --phase=enter-initrd:leave-initrd:sysinit:ready \
         --private-key="$work/pcr.key" --public-key="$public_key" > "$work/signature.json"

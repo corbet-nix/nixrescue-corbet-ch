@@ -60,7 +60,10 @@ The unattended self-test (C) may additionally consume one WiFi PSK sealed by the
 installed self-test UKI's TPM PCR 11 (`nixrescue.selftest.wifi`). Sops remains the only source of
 truth; the sealed credential is a derived delivery copy, refreshed whenever the UKI or TPM state
 changes. An unrefreshed seal is expected after an update and is reported by the self-test as
-`WiFi credential stale — re-seal pending`, never as a generic network failure.
+`WiFi credential stale — re-seal pending [stale]`, never as a generic network failure; every other
+unseal failure names its own class (`[pcr-policy-mismatch]`, `[no-tpm]`, `[tpm-lockout]`, ...)
+and carries the boot's PCR 11. The policy is bound to the `ready` boot phase, so enabling the
+WiFi credential also enables the systemd-pcrphase barriers in the rescue's initrd and stage 2.
 
 ## Quickstart
 

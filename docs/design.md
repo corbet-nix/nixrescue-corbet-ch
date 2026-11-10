@@ -141,10 +141,27 @@ network, then deletes the profile and shreds the plaintext. sops remains the onl
 the sealed credential is a derived delivery copy.
 
 A rescue update changes PCR 11, so the reconciler regenerates the signed policy and re-seals; until
-it does, the self-test reports `WiFi credential stale — re-seal pending` instead of a generic
-network failure. A persisted TPM canary makes the reconciler notice a cleared TPM, and the seal is
-idempotent when nothing changed. A signed policy (not a fixed PCR set) is used so a routine rescue
-update only needs the new UKI's measurement signed, not the PSK re-sealed by hand.
+it does, the self-test reports `WiFi credential stale — re-seal pending [stale]` instead of a
+generic network failure. A persisted TPM canary makes the reconciler notice a cleared TPM, and the
+seal is idempotent when nothing changed. A signed policy (not a fixed PCR set) is used so a routine
+rescue update only needs the new UKI's measurement signed, not the PSK re-sealed by hand.
+
+The signed value is PCR 11 after the boot phases `enter-initrd:leave-initrd:sysinit:ready`: the
+UKI's sections as systemd-stub measures them, then one extension per systemd-pcrphase barrier.
+NixOS runs no phase barrier unless asked, so `nixrescue.selftest.wifi.enable` turns them on in
+stage 1 and stage 2 (with `FailureAction=none`: a rescue must boot even when a TPM extension
+fails, and a missed extension only keeps the credential sealed). The first hardware self-test
+(Elitebook, release 9621616c, 2026-11-10) lacked them: PCR 11 stayed at the stub's value,
+systemd-creds found no signature for it (`ENOSTR`, "Device not a stream"; systemd 261.0 reports the
+same failure as `ENXIO`), and the self-test called that "stale". Each failure now carries its
+class, read from systemd-creds' own debug messages rather than the errno text, and the boot's
+PCR 11:
+`absent`, `stale`, `tpm-changed`, `credential-corrupt` and `signature-mismatch` are fixed by the
+next re-seal; `pcr-policy-mismatch` (the seal is for this UKI but the boot measured something
+else), `pcr-state-mismatch`, `tpm-lockout`, `no-tpm` and `decrypt-error` are not. The self-test VM
+boots the built UKI through TCG-enabled OVMF on swtpm, asserts that the measured PCR 11 equals the
+predicted `ready` value and that the credential unseals, then boots once more against a seal
+whose prediction stops a phase short and asserts the `pcr-policy-mismatch` class.
 
 ## Firmware: curated, not the whole redistributable set
 

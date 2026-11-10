@@ -138,31 +138,108 @@ let
       # The reconciler seals the CORBET PSK from sops against this self-test UKI's TPM PCR 11 and
       # writes the credential, the PCR policy public key and the signed PCR policy to the ESP. No
       # plaintext exists on any disk: the unsealed PSK lives in this tmpfs state directory only,
-      # is handed to NetworkManager through a 0600 keyfile in /run, and is shredded below. A stale
-      # seal (an update changed the UKI, or the TPM was cleared) is an expected state, not a
-      # crash: it is reported with the exact "re-seal pending" line and the next reconcile fixes it.
+      # is handed to NetworkManager through a 0600 keyfile in /run, and is shredded below.
+      #
+      # A failure is reported with its real class in brackets, never as a blanket "stale":
+      #   absent              the ESP carries no complete credential        (re-seal pending)
+      #   stale               sealed for another self-test UKI              (re-seal pending)
+      #   tpm-changed         sealed on another TPM, or before a TPM clear  (re-seal pending)
+      #   credential-corrupt  the ciphertext does not parse                 (re-seal pending)
+      #   signature-mismatch  PCR 11 is the sealed ready value, but the signed policy on the ESP
+      #                       does not cover it                             (re-seal pending)
+      #   pcr-policy-mismatch sealed for THIS UKI, but this boot's PCR 11 matches no signed phase:
+      #                       a measurement fault in the rescue, which a re-seal does not fix
+      #   pcr-state-mismatch  the TPM refused the PCR policy session
+      #   tpm-lockout         the TPM is in dictionary-attack lockout
+      #   no-tpm              the rescue sees no TPM2 resource manager device
+      #   decrypt-error       anything else; systemd-creds' own last message is kept verbatim
+      # PCR values are measurements, not secrets: the detail carries this boot's PCR 11 and the
+      # sealed phase values so a mismatch is diagnosable from the JSON alone.
       t0="$(ms_now)"
       wifi_id=${lib.escapeShellArg cfg.wifi.credentialName}
       wifi_ssid=${lib.escapeShellArg cfg.wifi.ssid}
       wifi_dir=${lib.escapeShellArg cfg.wifi.credentialDir}
       wifi_ok=fail
+      wifi_class=""
       wifi_detail=""
       wifi_checked=no
       wifi_plain="$state/wifi/wifi.psk"
+      wifi_err="$state/wifi/decrypt.err"
+      wifi_uki_sha=""
       wifi_iface="$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2 == "wifi" { print $1; exit }')"
       mkdir -p "$state/wifi"
       if esp_device="$(find_esp)"; then
         wifi_mount="$state/wifi-esp"
         mkdir -p "$wifi_mount"
         if mount -o ro "$esp_device" "$wifi_mount" 2>/dev/null; then
-          for f in "$wifi_id.cred" "$wifi_id.pcr-public-key.pem" "$wifi_id.pcr-signature.json"; do
+          for f in "$wifi_id.cred" "$wifi_id.pcr-public-key.pem" "$wifi_id.pcr-signature.json" "$wifi_id.seal.json"; do
             if [ -r "$wifi_mount$wifi_dir/$f" ]; then
               cp "$wifi_mount$wifi_dir/$f" "$state/wifi/$f"
             fi
           done
+          # The UKI this boot came from, to tell "sealed for another UKI" from "measured wrong".
+          if [ -r "$state/wifi/$wifi_id.cred" ] && [ -r "$wifi_mount/EFI/Linux/nixrescue-selftest.efi" ]; then
+            wifi_uki_sha="$(sha256sum "$wifi_mount/EFI/Linux/nixrescue-selftest.efi" 2>/dev/null | cut -d' ' -f1)"
+          fi
           umount "$wifi_mount" 2>/dev/null || true
         fi
       fi
+      wifi_pcr11="$(tr 'A-F' 'a-f' 2>/dev/null < /sys/class/tpm/tpm0/pcr-sha256/11 | tr -d '[:space:]')"
+      [ -n "$wifi_pcr11" ] || wifi_pcr11=unreadable
+      wifi_seal_field() { jq -r "$1 // empty" "$state/wifi/$wifi_id.seal.json" 2>/dev/null || true; }
+      # Which sealed phase, if any, this boot's PCR 11 equals: "sysinit" means the ready phase was
+      # never measured, "none" means no phase barrier ran at all or the UKI measured differently.
+      wifi_pcr_phase() {
+        local phase
+        phase="$(jq -r --arg v "$wifi_pcr11" '.pcr11 // {} | to_entries[] | select(.value == $v) | .key' \
+          "$state/wifi/$wifi_id.seal.json" 2>/dev/null | head -n1)"
+        printf '%s' "''${phase:-none}"
+      }
+      # Classify by systemd's own messages, not by the final errno text: the errno of one and the
+      # same failure changed between systemd point releases (a missing policy signature is ENXIO
+      # "No such device or address" in 261.0 and ENOSTR "Device not a stream" in 261.2). The
+      # decrypt therefore runs at debug level; its log holds digests and PCR values, never the
+      # plaintext, and lives only in this tmpfs directory.
+      wifi_log_has() { grep -q -F -e "$1" "$wifi_err" 2>/dev/null; }
+      wifi_classify() {
+        local err sealed_uki sealed_ready
+        err="$(grep -v -E '^(WARNING|ERROR):esys' "$wifi_err" 2>/dev/null | tail -n1 || true)"
+        sealed_uki="$(wifi_seal_field .selftest_uki_sha256)"
+        sealed_ready="$(wifi_seal_field .pcr11.ready)"
+        if [ ! -e /dev/tpmrm0 ]; then
+          wifi_class=no-tpm
+          wifi_detail="WiFi credential not unsealed [no-tpm]: the rescue sees no /dev/tpmrm0"
+        elif wifi_log_has "Couldn't find signature for this PCR bank" || wifi_log_has "Signature lacks data for PCR bank"; then
+          # The signed policy on the ESP has no entry for the PCR 11 this TPM holds.
+          if [ -n "$sealed_uki" ] && [ -n "$wifi_uki_sha" ] && [ "$sealed_uki" != "$wifi_uki_sha" ]; then
+            wifi_class=stale
+            wifi_detail="WiFi credential stale — re-seal pending [stale]: sealed for self-test UKI ''${sealed_uki:0:12}, this boot's UKI is ''${wifi_uki_sha:0:12}"
+          elif [ -n "$sealed_ready" ] && [ "$sealed_ready" = "$wifi_pcr11" ]; then
+            wifi_class=signature-mismatch
+            wifi_detail="WiFi credential stale — re-seal pending [signature-mismatch]: this boot's PCR 11 is the sealed ready value, but the signed policy on the ESP does not cover it (PCR11=$wifi_pcr11)"
+          else
+            wifi_class=pcr-policy-mismatch
+            wifi_detail="WiFi credential not unsealed [pcr-policy-mismatch]: this boot's PCR 11 matches no signed phase although the seal is for this UKI (PCR11=$wifi_pcr11 equals sealed phase: $(wifi_pcr_phase); sealed ready=''${sealed_ready:-unknown}) — a measurement fault that a re-seal does not fix"
+          fi
+        elif wifi_log_has "does not belong to this TPM"; then
+          wifi_class=tpm-changed
+          wifi_detail="WiFi credential stale — re-seal pending [tpm-changed]: sealed on another TPM or before a TPM clear"
+        elif wifi_log_has "TPM policy does not match current system state"; then
+          wifi_class=pcr-state-mismatch
+          wifi_detail="WiFi credential not unsealed [pcr-state-mismatch]: the TPM refused the PCR policy (PCR11=$wifi_pcr11)"
+        elif wifi_log_has "lockout" || wifi_log_has "No locks available"; then
+          wifi_class=tpm-lockout
+          wifi_detail="WiFi credential not unsealed [tpm-lockout]: the TPM is in dictionary-attack lockout"
+        elif wifi_log_has "Bad message" || wifi_log_has "corrupted" || wifi_log_has "too short" \
+          || wifi_log_has "Unknown encryption format"; then
+          wifi_class=credential-corrupt
+          wifi_detail="WiFi credential stale — re-seal pending [credential-corrupt]: the sealed credential does not parse"
+        else
+          wifi_class=decrypt-error
+          wifi_detail="WiFi credential not unsealed [decrypt-error]: systemd-creds failed (PCR11=$wifi_pcr11)"
+        fi
+        wifi_detail="$wifi_detail; systemd-creds: ''${err:-no message}"
+      }
       if [ -z "$wifi_iface" ] && [ ! -r "$state/wifi/$wifi_id.cred" ]; then
         # A machine with no WiFi hardware and no sealed credential (srv's wired rescue) has no
         # WiFi work to do. The check is omitted rather than failed; the network check still runs
@@ -172,11 +249,12 @@ let
         || [ ! -r "$state/wifi/$wifi_id.pcr-public-key.pem" ] \
         || [ ! -r "$state/wifi/$wifi_id.pcr-signature.json" ]; then
         wifi_checked=yes
-        wifi_detail="WiFi credential stale — re-seal pending (the ESP carries no complete sealed credential in $wifi_dir)"
-      elif systemd-creds decrypt --tpm2-device=auto --name="$wifi_id" \
+        wifi_class=absent
+        wifi_detail="WiFi credential absent — re-seal pending [absent]: the ESP carries no complete sealed credential in $wifi_dir"
+      elif SYSTEMD_LOG_LEVEL=debug systemd-creds decrypt --tpm2-device=auto --name="$wifi_id" \
           --tpm2-public-key="$state/wifi/$wifi_id.pcr-public-key.pem" \
           --tpm2-signature="$state/wifi/$wifi_id.pcr-signature.json" \
-          "$state/wifi/$wifi_id.cred" "$wifi_plain" 2>"$state/wifi/decrypt.err"; then
+          "$state/wifi/$wifi_id.cred" "$wifi_plain" 2>"$wifi_err"; then
         wifi_checked=yes
         wifi_ok=ok
         wifi_detail="unsealed ESP:$wifi_dir/$wifi_id.cred for SSID $wifi_ssid"
@@ -204,7 +282,7 @@ let
         fi
       else
         wifi_checked=yes
-        wifi_detail="WiFi credential stale — re-seal pending (the TPM policy does not match this boot: $(tail -n1 "$state/wifi/decrypt.err" 2>/dev/null || true))"
+        wifi_classify
       fi
       if [ "$wifi_checked" = yes ]; then
         add_check wifi_credential "$wifi_ok" "$wifi_detail" "$(( $(ms_now) - t0 ))"
@@ -222,7 +300,11 @@ let
       net_detail="no global IPv4 address appeared"
       ${lib.optionalString cfg.wifi.enable ''
       if [ "$wifi_checked" = yes ] && [ "$wifi_ok" != ok ]; then
-        net_detail="$net_detail (WiFi credential stale — re-seal pending)"
+        if [ -n "$wifi_class" ]; then
+          net_detail="$net_detail (WiFi credential not unsealed: $wifi_class)"
+        else
+          net_detail="$net_detail (WiFi unsealed but not connected)"
+        fi
       fi
       ''}
       deadline=$(( $(date +%s) + ${toString cfg.networkWaitSec} ))
@@ -246,7 +328,7 @@ let
       shred -u "$wifi_plain" 2>/dev/null || rm -f "$wifi_plain"
       rm -f "$state/wifi/decrypt.err" "$state/wifi/nmcli.err" \
         "$state/wifi/$wifi_id.cred" "$state/wifi/$wifi_id.pcr-public-key.pem" \
-        "$state/wifi/$wifi_id.pcr-signature.json"
+        "$state/wifi/$wifi_id.pcr-signature.json" "$state/wifi/$wifi_id.seal.json"
       ''}
 
       # ── sshd up ────────────────────────────────────────────────────────────────────────────
@@ -447,7 +529,7 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf cfg.enable (lib.mkMerge [ {
     # The initrd watchdog cannot use `sysctl`; make Magic SysRq available from the kernel command
     # line so its last resort is not itself a hang. A rescue trusts physical access by design.
     boot.kernelParams = [ "sysrq_always_enabled=1" ];
@@ -527,5 +609,33 @@ in
         message = "nixrescue.selftest.wifi.credentialDir must be an absolute safe path within the ESP";
       }
     ];
-  };
+  }
+
+  (lib.mkIf cfg.wifi.enable {
+    # The reconciler signs the credential's PCR 11 policy for the boot phase chain
+    # enter-initrd:leave-initrd:sysinit:ready, exactly what systemd-measure predicts and what
+    # systemd-stub plus the systemd-pcrphase barriers measure on a real machine. NixOS measures no
+    # boot phase unless asked, so without these PCR 11 stays at the stub's section value, matches
+    # no signed policy, and systemd-creds fails with ENOSTR ("Device not a stream"; the
+    # Elitebook's C of 9621616c, 2026-11-10). nixrescue-selftest.service already orders itself
+    # after systemd-pcrphase.service, so it decrypts under the `ready` value.
+    systemd.tpm2.pcrphases.enable = true;
+    boot.initrd.systemd.tpm2.pcrphases.enable = true;
+
+    # Upstream force-reboots when a phase cannot be extended. A rescue must come up on a broken
+    # TPM too; a missed extension only leaves PCR 11 outside the one signed chain, so the
+    # credential stays sealed and nothing else depends on these barriers.
+    systemd.services.systemd-pcrphase.unitConfig.FailureAction = "none";
+    systemd.services.systemd-pcrphase-sysinit.unitConfig.FailureAction = "none";
+    boot.initrd.systemd.services.systemd-pcrphase-initrd.unitConfig.FailureAction = "none";
+
+    assertions = [
+      {
+        assertion = config.systemd.tpm2.enable && config.boot.initrd.systemd.enable
+          && config.boot.initrd.systemd.tpm2.enable;
+        message = "nixrescue.selftest.wifi needs systemd TPM2 support in stage 1 and stage 2: the sealed credential's PCR 11 policy is measured by the systemd-pcrphase barriers";
+      }
+    ];
+  })
+  ]);
 }
