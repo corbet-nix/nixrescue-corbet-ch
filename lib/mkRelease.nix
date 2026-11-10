@@ -5,7 +5,8 @@
 # signed command line cryptographically binds the external bytes it is allowed to mount.
 #
 # selfTest = true additionally builds ONE second UKI from the same toplevel and the same image
-# binding, with `nixrescue.selftest` appended to its embedded command line. That is the only way to
+# binding, with `nixrescue.selftest` (plus `panic=10` and a watchdog timeout, see
+# lib/selftest-kernel-params.nix) appended to its embedded command line. That is the only way to
 # enter the self-test under Secure Boot: systemd-stub ignores a boot-loader-supplied command line
 # when Secure Boot is on, so the option must be INSIDE the signed UKI. A boot-loader type #1 entry
 # with `options ... nixrescue.selftest` is enough only on machines without Secure Boot. The self-test
@@ -43,12 +44,14 @@ let
     kernelParamFile = "${imageMetadata}/kernel-params";
   };
 
-  # The self-test UKI: same toplevel, same authenticated image binding, one extra kernel option.
-  # mkUki's own contract takes ONE kernel-parameter file, so the extended command line is one file.
+  # The self-test UKI: same toplevel, same authenticated image binding, plus the self-test's own
+  # kernel options (lib/selftest-kernel-params.nix: the mode, and a panic or a lockup resets the
+  # machine instead of holding it). mkUki's own contract takes ONE kernel-parameter file, so the
+  # extended command line is one file.
   selfTestKernelParams = pkgs.runCommand "${name}-selftest-kernel-params" { } ''
     set -euo pipefail
     cat ${imageMetadata}/kernel-params > "$out"
-    printf 'nixrescue.selftest\n' >> "$out"
+    printf '%s\n' ${lib.escapeShellArg (lib.concatStringsSep " " (import ./selftest-kernel-params.nix))} >> "$out"
   '';
   ukiSelfTest = mkUki {
     inherit image imageMetadata initPath toplevel;

@@ -8,8 +8,19 @@
 # VM. The test then reads the JSON back from the disk image ON THE HOST (mtools at the ESP
 # partition's byte offset) -- the guest cannot fake evidence the host did not find.
 #
-# The self-test waits in this check are raised (the 180 s production bound stays the default and is
-# a watchdog, not a test hook) because hosted CI may run without KVM.
+# THE WiFi PATH IS REAL. The VM has no wired NIC at all. Two mac80211_hwsim radios appear only
+# seconds AFTER the self-test started (the shape of a real driver binding its firmware
+# asynchronously); one is an access point (hostapd, SSID CORBET, the PSK the test sealed into the
+# TPM) with DHCP, the other is the station NetworkManager manages. The network check can therefore
+# pass only if the self-test unsealed the credential, waited for the late radio, and connected.
+# (Release 45c46252 could not: it looked the interface up once, through an `awk` that was on no
+# PATH, and reported "no WiFi interface is present" on hardware whose radio worked.)
+#
+# Three boots: (1) everything passes over WiFi, (2) a prediction the boot does not meet is a PCR
+# policy mismatch and the result is a failure, (3) a self-test that never gets to run is ended by the
+# stage-2 deadline, which records a failed result and resets the VM by itself.
+#
+# The production waits and the 240 s hard bound are kept, so boot 3 takes four minutes.
 { pkgs, lib, nixpkgs, nixrescueModule, overlayStoreModule, selftestModule, mkUki }:
 
 let
@@ -34,7 +45,9 @@ pkgs.testers.nixosTest {
         printf '%s' "$image_hash" > "$out/digest"
       '';
       imageKernelParams = "${imageMeta}/kernel-params";
-      selftestParams = pkgs.writeText "nixrescue-selftest-param" "nixrescue.selftest\n";
+      # The production self-test command line (mode, panic=10, hardware-watchdog timeout).
+      selftestParams = pkgs.writeText "nixrescue-selftest-param"
+        "${lib.concatStringsSep " " (import ../lib/selftest-kernel-params.nix)}\n";
       # One parameter file: mkUki takes exactly one, and this is the signed self-test UKI's whole
       # difference from the normal one.
       ukiParams = pkgs.runCommand "nixrescue-selftest-uki-params" { } ''
@@ -154,23 +167,34 @@ pkgs.testers.nixosTest {
           slotDevices = [ "/dev/vda2" ];
           espDevice = "/dev/vda1";
         };
-        # Hosted CI may have no KVM: give the checks room, keep the 180 s watchdog out of the way.
+        # The production bounds (timeoutSec 240, 30 s waits); only the WiFi waits are wider for a
+        # loaded build host.
         selftest = {
-          timeoutSec = 600;
-          networkWaitSec = 180;
-          sshdWaitSec = 180;
           wifi = {
             enable = true;
             ssid = "CORBET";
             credentialName = "nixrescue-wifi";
             credentialDir = "/EFI/nixrescue/wifi";
-            connectTimeoutSec = 5;
+            interfaceWaitSec = 90;
+            connectTimeoutSec = 60;
           };
         };
       };
 
       environment.systemPackages = [ pkgs.systemd ];
 
+      # NetworkManager is the rescue's network stack. No wired NIC exists (below): the only way to
+      # a global address is the WiFi the self-test brings up. The access point radio is not
+      # NetworkManager's (mac80211_hwsim gives radio N the address 02:00:00:00:0N:00).
+      networking.networkmanager.enable = true;
+      networking.networkmanager.unmanaged = [ "mac:02:00:00:00:01:00" ];
+      # nixpkgs' qemu-vm.nix turns wpa_supplicant off ("Wireless won't work in the VM", mkVMOverride
+      # = priority 10). Here it does: put back what NetworkManager's module enables on real
+      # hardware (a D-Bus controlled wpa_supplicant), or NetworkManager cannot activate one.
+      networking.wireless.enable = lib.mkOverride 9 true;
+      networking.useDHCP = lib.mkForce false;
+      virtualisation.vlans = lib.mkForce [ ];
+      virtualisation.qemu.networkingOptions = lib.mkForce [ "-nic none" ];
       documentation.enable = false;
       documentation.nixos.enable = false;
 
@@ -186,7 +210,9 @@ pkgs.testers.nixosTest {
       # missing boot-phase measurements went unseen until real hardware (2026-11-10).
       virtualisation.efi.OVMF = pkgs.OVMFFull.fd;
       # A guest reset ENDS the VM: that is how this test proves the self-test rebooted.
-      virtualisation.qemu.options = [ "-no-reboot" ];
+      # An i6300esb hardware watchdog: the self-test command line's systemd.watchdog_sec must arm
+      # it once its driver loads (after PID 1 started), the way the Intel TCO arms on a laptop.
+      virtualisation.qemu.options = [ "-no-reboot" "-device" "i6300esb" ];
       systemd.services.register-nix-paths.enable = false;
 
       # The ESP has no credential before this boot. Seal the test PSK to the SAME signed PCR 11
@@ -221,6 +247,10 @@ pkgs.testers.nixosTest {
             --tpm2-signature="$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.pcr-signature.json" --name=nixrescue-wifi \
             /run/test-wifi.psk "$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.cred"
           chmod 0600 "$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.cred"
+          # The test access point uses the same passphrase (test-only; /run, 0600).
+          install -m 0600 /dev/null /run/test-hostapd.conf
+          printf 'driver=nl80211\nssid=CORBET\nhw_mode=g\nchannel=6\nwpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' \
+            "$(cat /run/test-wifi.psk)" > /run/test-hostapd.conf
           # Diagnostics for the console log: the same decrypt the self-test runs, at debug level.
           SYSTEMD_LOG_LEVEL=debug "$creds" decrypt --tpm2-device=auto \
             --tpm2-public-key="$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.pcr-public-key.pem" \
@@ -234,6 +264,70 @@ pkgs.testers.nixosTest {
         '';
       };
 
+      # The radios appear late: 8 s after the credential was sealed, i.e. after the self-test has
+      # started. Radio 1 becomes the access point (hostapd + DHCP on 192.168.77.0/24) in a network
+      # namespace of its own, so its address is invisible to the self-test's network check (the
+      # radios still share hwsim's medium: their netgroup is fixed when they are created).
+      systemd.services.nixrescue-test-late-radio = {
+        description = "test: WiFi radios that appear after the self-test started, one of them an access point";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "nixrescue-test-wifi-seal.service" ];
+        unitConfig.ConditionKernelCommandLine = "nixrescue.selftest";
+        path = [ pkgs.kmod pkgs.iproute2 pkgs.iw pkgs.hostapd pkgs.dnsmasq pkgs.coreutils ];
+        serviceConfig.Type = "simple";
+        script = ''
+          set -euo pipefail
+          sleep 8
+          modprobe mac80211_hwsim radios=2
+          ap=""
+          for _ in $(seq 1 100); do
+            for d in /sys/class/net/*; do
+              [ "$(cat "$d/address" 2>/dev/null)" = 02:00:00:00:01:00 ] && ap="''${d##*/}"
+            done
+            [ -n "$ap" ] && break
+            sleep 0.2
+          done
+          [ -n "$ap" ]
+          phy="$(basename "$(readlink -f "/sys/class/net/$ap/phy80211")")"
+          ip netns add testap
+          iw phy "$phy" set netns name testap
+          ip netns exec testap ip link set lo up
+          ip netns exec testap ip link set "$ap" up
+          ip netns exec testap ip addr add 192.168.77.1/24 dev "$ap"
+          ip netns exec testap dnsmasq --conf-file=/dev/null --user=root --port=0 --interface="$ap" --bind-interfaces \
+            --dhcp-range=192.168.77.10,192.168.77.50,255.255.255.0,1h \
+            --dhcp-leasefile=/run/test-dnsmasq.leases --pid-file=/run/test-dnsmasq.pid
+          printf 'interface=%s\n' "$ap" | cat - /run/test-hostapd.conf > /run/test-hostapd-ap.conf
+          exec ip netns exec testap hostapd /run/test-hostapd-ap.conf
+        '';
+      };
+
+      # Boot 3 only (a marker the host puts on the ESP): the self-test is held before it starts, so
+      # nothing but the stage-2 deadline can end this boot.
+      systemd.services.nixrescue-test-hold-selftest = {
+        description = "test: hold the self-test when the ESP carries the hold marker";
+        wantedBy = [ "multi-user.target" ];
+        before = [ "nixrescue-selftest.service" ];
+        after = [ "nixrescue-test-wifi-seal.service" ];
+        unitConfig.ConditionKernelCommandLine = "nixrescue.selftest";
+        path = [ pkgs.util-linux pkgs.coreutils ];
+        serviceConfig = {
+          Type = "oneshot";
+          TimeoutStartSec = "infinity";
+        };
+        script = ''
+          mkdir -p /run/test-hold-esp
+          mount -o ro /dev/vda1 /run/test-hold-esp
+          held=no
+          [ -e /run/test-hold-esp/EFI/nixrescue/test-hold-selftest ] && held=yes
+          umount /run/test-hold-esp
+          if [ "$held" = yes ]; then
+            echo "test: holding the self-test; only the deadline can end this boot" > /dev/console
+            exec sleep infinity
+          fi
+        '';
+      };
+
       system.build.testDisk = mkDisk;
       system.build.testWifiPolicy = wifiPolicy;
     };
@@ -243,6 +337,7 @@ pkgs.testers.nixosTest {
     ''
       import json
       import os
+      import re
       import shutil
       import subprocess
 
@@ -294,16 +389,39 @@ pkgs.testers.nixosTest {
       assert data["release"] == digest, data
       assert data["slot"]["label"] == "nixrescue-a", data
       assert data["slot"]["mode"] == "RAM copy", data
-      # The credential sealed to the host-computed policy unseals under the real measurement; the
-      # VM has no WiFi interface, so the network check passes over the wired NIC.
-      for name in ("slot_resolution", "ram_copy", "drivers", "block_devices", "wifi_credential", "network", "sshd", "esp_write"):
+      # The credential sealed to the host-computed policy unseals under the real measurement, the
+      # late radio is waited for, NetworkManager connects to the test access point, and the only
+      # global address in this NIC-less VM is the one its DHCP handed out.
+      for name in ("tools", "slot_resolution", "ram_copy", "drivers", "block_devices", "wifi_credential",
+                   "wifi_interface", "wifi_connect", "network", "sshd", "esp_write", "completed"):
           assert name in data["checks"], (name, data)
           assert data["checks"][name]["ok"] is True, (name, data)
           assert isinstance(data["checks"][name]["ms"], int), (name, data)
       assert "unsealed ESP:" in data["checks"]["wifi_credential"]["detail"], data
+      # A DHCP lease from the access point's range, on the station (the AP itself is in another
+      # network namespace).
+      assert re.search(r"inet 192\.168\.77\.([1-4][0-9]|50)/24", data["checks"]["network"]["detail"]), data
+      # The radio appeared about 8 s after the seal: the self-test waited for it.
+      assert data["checks"]["wifi_interface"]["ms"] >= 1000, data
       assert data["passed"] is True, data
       assert data["duration_ms"] >= 0, data
-      print("self-test JSON verified on the host:", json.dumps(data)[:400])
+      # The kernel release is recorded; hwsim loads no firmware, so that field is present but empty.
+      assert data["kernel"] != "" and "wifi_firmware" in data, data
+      print("self-test JSON verified on the host:", json.dumps(data)[:1200])
+
+      def esp_text(path):
+          got = subprocess.run(["${pkgs.mtools}/bin/mtype", "-i", f"{disk}@@{esp_offset}", path],
+                               capture_output=True, text=True)
+          assert got.returncode == 0, f"{path} is not on the ESP: {got.stderr}"
+          return got.stdout
+
+      log = esp_text(f"::EFI/nixrescue/selftest/{digest}.log")
+      assert "nixrescue-selftest evidence: release=" + digest in log, log[:500]
+      assert "reason=finished passed=true" in log, log[:500]
+      assert "panic=10" in log, log[:800]
+      # PID 1 armed the hardware watchdog that appeared after it started.
+      assert "Watchdog running with a hardware timeout" in log, [l for l in log.splitlines() if "atchdog" in l]
+      print("boot log on the ESP:", len(log), "bytes")
 
       with subtest("a prediction the boot does not meet is a PCR policy mismatch, not a stale seal"):
           for src, dst in (("signature-short.json", "nixrescue-wifi.pcr-signature.json"),
@@ -333,7 +451,30 @@ pkgs.testers.nixosTest {
           # 261.2); the class comes from systemd's debug message, so only the prefix is asserted.
           assert "Failed to unseal secret using TPM2" in wifi["detail"], wifi
           assert "equals sealed phase: none" in wifi["detail"], wifi
-          assert data["checks"]["network"]["ok"] is True, data
+          # The radio is still found; with no credential there is no connection and, in this
+          # NIC-less VM, no network, and the reason is named.
+          assert data["checks"]["wifi_interface"]["ok"] is True, data
+          assert "wifi_connect" not in data["checks"], data
+          assert data["checks"]["network"]["ok"] is False, data
+          assert "pcr-policy-mismatch" in data["checks"]["network"]["detail"], data
+          assert data["checks"]["completed"]["ok"] is True, data
           assert data["passed"] is False, data
+
+      with subtest("a self-test that never runs is ended by the stage-2 deadline with a failed result"):
+          marker = os.path.join(tmp_dir, "test-hold-selftest")
+          open(marker, "w").write("hold\n")
+          subprocess.run(["${pkgs.mtools}/bin/mcopy", "-o", "-i", f"{disk}@@{esp_offset}", marker,
+                          "::EFI/nixrescue/test-hold-selftest"], check=True)
+          machine.start()
+          # No human: the deadline (240 s after boot) records and resets; -no-reboot ends the VM.
+          machine.wait_for_shutdown()
+          data = json.loads(esp_text(f"::EFI/nixrescue/selftest/{digest}.json"))
+          print("third boot result:", json.dumps(data)[:800])
+          assert data["release"] == digest, data
+          assert data["passed"] is False, data
+          assert data["checks"]["completed"]["ok"] is False, data
+          assert "hard deadline 240s" in data["checks"]["completed"]["detail"], data
+          log = esp_text(f"::EFI/nixrescue/selftest/{digest}.log")
+          assert "reason=hard deadline 240s" in log, log[:500]
     '';
 }

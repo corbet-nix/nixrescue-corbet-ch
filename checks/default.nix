@@ -55,6 +55,9 @@
 
   # Every generated self-test tool (record, arm, maintain, vm) builds and passes shellcheck.
   selftest-tools = import ./selftest-tools.nix { inherit pkgs mkReconciler; };
+  # The arm tool against real EFI variables: a consumed self-test one-shot that left no new result
+  # is recorded as a failure; a new result, a pending one-shot or an old armed record is not judged.
+  selftest-arm-test = import ./selftest-arm-test.nix { inherit pkgs lib mkReconciler; };
 
   # The B tool consumes its trigger (pending-b) before it can exit on any path, so the host's
   # PathExists= path unit cannot refire on an early exit (2026-11-07 start-limit loop on srv).

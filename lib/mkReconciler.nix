@@ -16,7 +16,8 @@
 #
 # The same function also exposes the surrounding tools as `passthru.selfTest`:
 #   record    read self-test JSON results from the ESP into the per-slot state
-#   arm       arm the next boot as a one-shot into the self-test UKI (only when no C pass exists)
+#   arm       arm the next boot as a one-shot into the self-test UKI (only when no C pass exists);
+#             a consumed one-shot that left no new result is recorded as a failed C
 #   maintain  record, reconcile, arm: the command a nixdeploy receiver points at
 #   vm        run the configured QEMU boot test (B) for a pending slot write
 { pkgs
@@ -977,6 +978,9 @@ let
       current="$esp/EFI/Linux/${espFileName}"
       [ -r "$current" ] || exit 0
       [ -d "$esp/EFI/Linux" ] || exit 0
+      # The UKI command line is read through a file here; without the directory every read fails
+      # and the tool would exit 0 without arming.
+      mkdir -p "$state_dir"
 
       uki_cmdline() {
         local file="$1" section="$state_dir/cmdline-arm-$RANDOM" rewritten="$state_dir/objcopy-arm-$RANDOM"
@@ -1009,18 +1013,60 @@ let
       [ "$installed" = "$declared_digest" ] || exit 0
 
       # Arm once per boot, not once per receiver tick (the receiver runs every minute).
+      # The armed record is "<release> <boot id that armed> <sha256 of the release's ESP result
+      # at arming time, or ->".
       boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
       armed_file="$state_dir/armed"
-      if [ -r "$armed_file" ] && [ "$(cat "$armed_file")" = "$installed $boot_id" ]; then
+      results_dir="$esp"${escape stResultsDir}
+      result_file="$results_dir/$installed.json"
+      result_hash() {
+        if [ -f "$result_file" ]; then sha256sum "$result_file" | cut -d' ' -f1; else printf '%s' -; fi
+      }
+      # The one-shot this tool set and systemd-boot has not consumed yet (systemd-boot deletes the
+      # variable when it boots the entry). The variable is 4 attribute bytes, then UTF-16LE.
+      oneshot_pending() {
+        local var=/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+        [ -r "$var" ] && [ "$(tail -c +5 "$var" | tr -d '\000')" = "$entry" ]
+      }
+      armed_release="" armed_boot="" armed_result=""
+      if [ -r "$armed_file" ]; then
+        read -r armed_release armed_boot armed_result < "$armed_file" || true
+      fi
+      if [ "$armed_release" = "$installed" ] && [ "$armed_boot" = "$boot_id" ]; then
         exit 0
+      fi
+
+      # A self-test boot that left NO new result is a failure, not "not tested yet": systemd-boot
+      # consumed the one-shot (so the rescue was entered), yet the release's result on the ESP is
+      # byte-identical to the one present when this tool armed it. That is a hang or a power loss
+      # before the rescue could write its started record (a hang after it leaves that record, which
+      # already says failed). An armed record without the third field predates this rule and is
+      # not judged.
+      if [ "$armed_release" = "$installed" ] && [ -n "$armed_result" ] && [ "$armed_boot" != "$boot_id" ] \
+        && ! oneshot_pending && [ "$(result_hash)" = "$armed_result" ]; then
+        mkdir -p "$results_dir" "$state_dir/selftest"
+        jq -cn --arg release "$installed" --arg armed_boot "$armed_boot" --arg now "$(date -u +%FT%TZ)" \
+          '{schema: "nixrescue-selftest-v1", release: $release, release_size: 0, init: "",
+            started: "unknown", finished: $now, duration_ms: 0, passed: false, synthetic: true,
+            slot: {device: "", label: "", mode: ""}, boot_id: "",
+            checks: {completed: {ok: false, ms: 0,
+              detail: ("the self-test boot armed in boot " + $armed_boot + " left no result: it hung, crashed or lost power before its first write (the one-shot was consumed); recorded by the main system")}}}' \
+          > "$results_dir/.$installed.json.tmp"
+        sync "$results_dir/.$installed.json.tmp"
+        mv -f "$results_dir/.$installed.json.tmp" "$result_file"
+        install -m0644 "$result_file" "$state_dir/selftest/$installed.json.new"
+        mv -f "$state_dir/selftest/$installed.json.new" "$state_dir/selftest/$installed.json"
+        echo "nixrescue-selftest-arm-${name}: the self-test boot of $installed (armed in boot $armed_boot) left no result; recorded as failed" >&2
       fi
 
       if [ -r "$state_dir/selftest/$installed.json" ] \
         && [ "$(jq -r '.passed // false' "$state_dir/selftest/$installed.json" 2>/dev/null)" = true ]; then
         # The installed release already passed the real-hardware self-test: no arming, and the
         # transient self-test UKI can go (its one-shot, if any, was consumed by this very boot).
+        # An empty ID removes the variable; without an argument bootctl refuses, which the old
+        # `|| true` hid (a pending one-shot then pointed at the removed entry).
         rm -f "$esp/EFI/Linux/$entry" "$armed_file"
-        bootctl --esp-path="$esp" set-oneshot >/dev/null 2>&1 || true
+        bootctl --esp-path="$esp" set-oneshot "" >/dev/null 2>&1 || true
         exit 0
       fi
 
@@ -1050,7 +1096,8 @@ let
         echo "nixrescue-selftest-arm-${name}: could not arm the one-shot self-test entry $entry" >&2
         exit 1
       }
-      printf '%s %s\n' "$installed" "$boot_id" > "$armed_file"
+      printf '%s %s %s\n' "$installed" "$boot_id" "$(result_hash)" > "$armed_file.new"
+      mv -f "$armed_file.new" "$armed_file"
       echo "nixrescue-selftest-arm-${name}: next boot is the rescue self-test once (entry $entry); release $installed has no passed self-test yet"
       ''}
     '';

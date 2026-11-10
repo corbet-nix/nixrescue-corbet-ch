@@ -65,6 +65,12 @@ unseal failure names its own class (`[pcr-policy-mismatch]`, `[no-tpm]`, `[tpm-l
 and carries the boot's PCR 11. The policy is bound to the `ready` boot phase, so enabling the
 WiFi credential also enables the systemd-pcrphase barriers in the rescue's initrd and stage 2.
 
+Every way out of a self-test boot leaves a result and a reboot with no human. The first thing
+written is a failed "started, not finished" result. A stage-2 deadline records and reboots, the
+reboot has a SysRq backstop, and the self-test UKI carries `panic=10` and a hardware-watchdog
+timeout. The main records a failure when a consumed self-test boot left no new result. The boot's
+journal is left on the ESP next to the JSON. See `docs/design.md`, "Self-test fail-safe".
+
 ## Quickstart
 
 ```nix

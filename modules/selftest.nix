@@ -6,8 +6,26 @@
 # need in an emergency actually worked -- slot resolution, the authenticated RAM copy, the storage
 # and overlay drivers, the visible block devices, a working network, and sshd -- writes one JSON
 # result per release to the ESP, and reboots. systemd-boot's LoaderEntryOneShot guarantees the next
-# boot is the normal default again; the hard watchdog below guarantees the machine always continues
-# even if a check hangs.
+# boot is the normal default again.
+#
+# FAIL-SAFE (2026-11-10). Every way out of a self-test boot leaves a result and a reboot, with no
+# human:
+#   * The first thing the self-test writes is a FAILED result ("started, not finished"). A hang, a
+#     crash or a power cut after that point therefore leaves a failed result, never "not tested".
+#     The final write replaces it.
+#   * The stage-2 deadline (`timeoutSec` after boot, started at sysinit, not after it) writes a
+#     failed result with every check recorded so far, saves the boot log, and reboots.
+#   * The stage-1 deadline resets the machine if the initrd still runs at `timeoutSec`.
+#   * The reboot itself has a backstop: reboot(2) runs every driver's shutdown hook, and one that
+#     never returns would hold the machine forever. A separate process forces SysRq b (an immediate
+#     reset without driver shutdown) if the orderly restart has not happened `rebootBackstopSec`
+#     later.
+#   * The self-test UKI's command line carries `panic=10` and a hardware-watchdog timeout
+#     (lib/selftest-kernel-params.nix), so a kernel panic or a lockup also ends in a reset.
+#   * The boot's journal (kernel messages included) is written next to the JSON as
+#     `<release>.log`, bounded, one per release: the next failure is diagnosable from the ESP.
+#   * The main's arm tool (lib/mkReconciler.nix) records a failure when a consumed self-test boot
+#     left no new result at all (a hang before stage 2).
 #
 # The result is evidence, not authority: the main system reads it on the next normal boot
 # (lib.mkReconciler's `record` tool) and records pass/fail per slot. This module never decides
@@ -16,6 +34,19 @@
 
 let
   cfg = config.nixrescue.selftest;
+
+  # Every external command the script calls. writeShellApplication puts only its runtimeInputs in
+  # front of the unit's default PATH (coreutils, findutils, grep, sed, systemd), and shellcheck does
+  # not notice a command that is on neither. The `tools` check resolves each one at run time, so a
+  # missing command is a failed check with its name in the JSON instead of a silently empty result.
+  # 2026-11-10: `awk` found the WiFi interface but was on neither PATH, so release 45c46252
+  # reported "no WiFi interface is present" on a laptop whose radio worked. The script uses no awk.
+  requiredCommands = [
+    "date" "sed" "head" "tail" "tr" "cut" "cat" "dirname" "basename" "readlink" "uname" "stat"
+    "sha256sum" "install" "rm" "mv" "mkdir" "shred" "sleep" "sync"
+    "blkid" "lsblk" "mount" "umount" "dmesg" "rfkill" "setsid" "flock"
+    "jq" "grep" "ip" "nmcli" "systemd-creds" "systemctl" "journalctl"
+  ];
 
   # GNU date's %3N gives millisecond timings; every check is timed around its own wait.
   selftestScript = pkgs.writeShellApplication {
@@ -32,20 +63,194 @@ let
     ];
     text = ''
       set +e
+      # `run` (nixrescue-selftest.service) or `deadline` (the stage-2 hard bound).
+      mode="''${1:-run}"
       state=/run/nixrescue-selftest
       checks="$state/checks.tsv"
       mkdir -p "$state"
-      : > "$checks"
-      started_utc="$(date -u +%FT%TZ)"
-      start_ms="$(date +%s%3N)"
-      overall=ok
 
       ms_now() { date +%s%3N; }
       add_check() { # <name> <ok|fail> <detail> <ms>
-        printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$checks"
-        [ "$2" = ok ] || overall=fail
-        printf 'nixrescue-selftest: %-16s %s (%sms) %s\n' "$1" "$2" "$4" "$3" >&2
+        local detail
+        detail="$(printf '%s' "$3" | tr '\t\n' '  ')"
+        printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$detail" "$4" >> "$checks"
+        printf 'nixrescue-selftest: %-16s %s (%sms) %s\n' "$1" "$2" "$4" "$detail" >&2
       }
+
+      # ── the release this boot authenticated ────────────────────────────────────────────────
+      release_info="$(${cfg.releaseInfoCommand} 2>/dev/null || true)"
+      release_digest="$(printf '%s\n' "$release_info" | sed -n 's/^image-sha256=//p')"
+      case "$release_digest" in *[!0-9a-f]*|"") release_digest=unknown ;; esac
+      [ "''${#release_digest}" -eq 64 ] || release_digest=unknown
+      release_size="$(printf '%s\n' "$release_info" | sed -n 's/^image-size=//p')"
+      case "$release_size" in *[!0-9]*|"") release_size=0 ;; esac
+      init_path="$(printf '%s\n' "$release_info" | sed -n 's/^init=//p')"
+
+      # ── the ESP that armed this boot ───────────────────────────────────────────────────────
+      # Two passes: first an ESP that carries the transient self-test UKI this boot came from, then
+      # any ESP with a rescue UKI or pointer. A rescue stick that happens to be plugged in must not
+      # win over the ESP that armed this boot. Used for the sealed WiFi credential and the results.
+      find_esp() {
+        local dev fstype m pass marker
+        for pass in selftest rescue; do
+          while IFS=' ' read -r dev fstype; do
+            [ "$fstype" = vfat ] || continue
+            m="$state/esp-probe"
+            mkdir -p "$m"
+            mount -o ro "$dev" "$m" 2>/dev/null || continue
+            if [ "$pass" = selftest ]; then
+              marker="$m/EFI/Linux/nixrescue-selftest.efi"
+            else
+              marker="$m/EFI/Linux/nixrescue.efi"
+            fi
+            if [ -e "$marker" ] || { [ "$pass" = rescue ] && [ -d "$m/EFI/nixrescue" ]; }; then
+              umount "$m"
+              printf '%s' "$dev"
+              return 0
+            fi
+            umount "$m"
+          done < <(lsblk -rno PATH,FSTYPE 2>/dev/null)
+        done
+        return 1
+      }
+
+      # The WiFi firmware the kernel actually loaded, as the driver reports it (iwlwifi: "loaded
+      # firmware version 107.b2a0d4b2.0 bz-b0-fm-c0-c107.ucode op_mode iwlmld"); empty if none. With
+      # the kernel release in the same JSON, a failure tells a kernel problem from a WiFi one.
+      wifi_firmware_loaded() {
+        dmesg 2>/dev/null | grep -o -E 'loaded firmware version [^ ]+ [^ ]+( op_mode [^ ]+)?' | tail -n1
+      }
+
+      # The started record, the final result and the deadline's result all go through here, under
+      # one lock: whichever writes last leaves a complete JSON. `completed` is the extra check that
+      # says whether the self-test reached its end; anything but ok makes the result a failure.
+      write_result() ( # <completed: ok|fail> <completed detail>
+        flock -w 30 8 || exit 1
+        esp_device="$(find_esp)" || exit 1
+        mnt="$state/esp-write"
+        mkdir -p "$mnt"
+        mount -o rw "$esp_device" "$mnt" 2>/dev/null || exit 1
+        target_dir="$mnt${cfg.resultsDir}"
+        rc=1
+        if mkdir -p "$target_dir"; then
+          started_ms="$(cat "$state/start-ms" 2>/dev/null || ms_now)"
+          checks_json="$( { cat "$checks" 2>/dev/null
+              printf 'completed\t%s\t%s\t%s\n' "$1" "$(printf '%s' "$2" | tr '\t\n' '  ')" "$(( $(ms_now) - started_ms ))"
+            } | jq -Rn '[inputs | split("\t") | {key: .[0], value: {ok: (.[1] == "ok"), ms: (.[3] | tonumber), detail: .[2]}}] | from_entries')"
+          passed=true
+          [ "$1" = ok ] || passed=false
+          if cut -f2 "$checks" 2>/dev/null | grep -qvx ok; then passed=false; fi
+          jq -cn \
+            --arg schema "nixrescue-selftest-v1" \
+            --arg release "$release_digest" \
+            --argjson release_size "$release_size" \
+            --arg init "$init_path" \
+            --arg started "$(cat "$state/started-utc" 2>/dev/null || echo unknown)" \
+            --arg finished "$(date -u +%FT%TZ)" \
+            --argjson duration_ms "$(( $(ms_now) - started_ms ))" \
+            --argjson passed "$passed" \
+            --arg slot_device "$(sed -n 's/^device=//p' "$state/slot" 2>/dev/null)" \
+            --arg slot_label "$(sed -n 's/^label=//p' "$state/slot" 2>/dev/null)" \
+            --arg slot_mode "$(sed -n 's/^mode=//p' "$state/slot" 2>/dev/null)" \
+            --arg boot_id "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" \
+            --arg kernel "$(uname -r)" \
+            --arg wifi_firmware "$(wifi_firmware_loaded)" \
+            --argjson checks "$checks_json" \
+            '{schema: $schema, release: $release, release_size: $release_size, init: $init,
+              started: $started, finished: $finished, duration_ms: $duration_ms, passed: $passed,
+              slot: {device: $slot_device, label: $slot_label, mode: $slot_mode}, boot_id: $boot_id,
+              kernel: $kernel, wifi_firmware: $wifi_firmware,
+              checks: $checks}' > "$target_dir/.$release_digest.json.tmp" \
+            && sync "$target_dir/.$release_digest.json.tmp" \
+            && mv -f "$target_dir/.$release_digest.json.tmp" "$target_dir/$release_digest.json" \
+            && sync \
+            && rc=0
+          printf '%s' "$esp_device" > "$state/esp-device"
+        fi
+        umount "$mnt" 2>/dev/null || true
+        exit "$rc"
+      ) 8>"$state/esp.lock"
+
+      # The boot's own journal (kernel messages included), bounded, next to the JSON. One per
+      # release: logs of other releases are removed, so the ESP holds at most one.
+      write_evidence() ( # <reason>
+        flock -w 30 8 || exit 1
+        esp_device="$(find_esp)" || exit 1
+        mnt="$state/esp-write"
+        mkdir -p "$mnt"
+        mount -o rw "$esp_device" "$mnt" 2>/dev/null || exit 1
+        target_dir="$mnt${cfg.resultsDir}"
+        rc=1
+        if mkdir -p "$target_dir"; then
+          for old in "$target_dir"/*.log; do
+            [ -e "$old" ] && [ "$old" != "$target_dir/$release_digest.log" ] && rm -f "$old"
+          done
+          {
+            printf 'nixrescue-selftest evidence: release=%s boot_id=%s reason=%s\n' \
+              "$release_digest" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "$1"
+            printf 'kernel: %s\ncmdline: %s\n' "$(uname -r)" "$(cat /proc/cmdline 2>/dev/null)"
+            for w in /sys/class/watchdog/watchdog*; do
+              [ -r "$w/identity" ] || continue
+              printf 'watchdog: %s identity=%s state=%s timeout=%s\n' "''${w##*/}" \
+                "$(cat "$w/identity" 2>/dev/null)" "$(cat "$w/state" 2>/dev/null)" "$(cat "$w/timeout" 2>/dev/null)"
+            done
+            printf -- '--- journal (this boot, last %s bytes)\n' ${toString cfg.evidenceLogBytes}
+            journalctl -b -o short-monotonic --no-pager 2>&1 | tail -c ${toString cfg.evidenceLogBytes}
+          } > "$target_dir/.$release_digest.log.tmp" \
+            && sync "$target_dir/.$release_digest.log.tmp" \
+            && mv -f "$target_dir/.$release_digest.log.tmp" "$target_dir/$release_digest.log" \
+            && sync \
+            && rc=0
+        fi
+        umount "$mnt" 2>/dev/null || true
+        exit "$rc"
+      ) 8>"$state/esp.lock"
+
+      # Leave the self-test boot. reboot(2) runs every driver's shutdown hook first; one that never
+      # returns would keep the machine on this screen until someone pulls the power. The backstop is
+      # a separate process that forces SysRq b (a reset WITHOUT driver shutdown) if the orderly
+      # restart has not happened ${toString cfg.rebootBackstopSec}s later. Everything that matters is
+      # already synced and unmounted; the root is a RAM copy.
+      leave() {
+        sync
+        setsid -f ${pkgs.runtimeShell} -c 'sleep ${toString cfg.rebootBackstopSec}; echo "nixrescue-selftest: the reboot did not happen within ${toString cfg.rebootBackstopSec}s; forcing a reset (SysRq b)" > /dev/console; echo b > /proc/sysrq-trigger' \
+          < /dev/null > /dev/null 2>&1
+        ${cfg.rebootCommand} || { echo "nixrescue-selftest: reboot command failed; forcing one" >&2; echo b > /proc/sysrq-trigger; }
+      }
+
+      # ── stage-2 hard deadline ──────────────────────────────────────────────────────────────
+      if [ "$mode" = deadline ]; then
+        reason="hard deadline ${toString cfg.timeoutSec}s after boot reached in stage 2"
+        echo "nixrescue-selftest: $reason; recording a failed result and rebooting" > /dev/console
+        if [ ! -e "$state/finished" ]; then
+          if [ ! -e "$state/start-ms" ]; then
+            # The self-test never started: count from boot.
+            printf '%s\n' "$(( $(ms_now) - $(cut -d. -f1 /proc/uptime) * 1000 ))" > "$state/start-ms"
+            echo unknown > "$state/started-utc"
+          fi
+          write_result fail "$reason before the self-test finished; the checks recorded so far are kept" \
+            || echo "nixrescue-selftest: the deadline could not write a result to the ESP" > /dev/console
+        fi
+        write_evidence "$reason" || true
+        leave
+        exit 0
+      fi
+
+      : > "$checks"
+      date -u +%FT%TZ > "$state/started-utc"
+      ms_now > "$state/start-ms"
+
+      # ── every command this script calls resolves ───────────────────────────────────────────
+      t0="$(ms_now)"
+      missing_commands=""
+      for command_name in ${lib.escapeShellArgs requiredCommands}; do
+        command -v "$command_name" > /dev/null 2>&1 || missing_commands="$missing_commands $command_name"
+      done
+      if [ -z "$missing_commands" ]; then
+        add_check tools ok "${toString (builtins.length requiredCommands)} commands resolve" "$(( $(ms_now) - t0 ))"
+      else
+        add_check tools fail "not on PATH:$missing_commands" "$(( $(ms_now) - t0 ))"
+      fi
 
       # ── slot resolution and the authenticated RAM copy ──────────────────────────────────────
       t0="$(ms_now)"
@@ -56,6 +261,15 @@ let
       else
         slot_device=""; slot_mode=""; slot_mounted=""
       fi
+      slot_label="$(blkid -p -s PART_ENTRY_NAME -o value "$slot_device" 2>/dev/null | head -n1 | tr -d '\r\n')"
+      [ -n "$slot_label" ] || slot_label="$(lsblk -dnro PARTLABEL "$slot_device" 2>/dev/null | head -n1 | tr -d '\r\n')"
+      printf 'device=%s\nlabel=%s\nmode=%s\n' "$slot_device" "$slot_label" "$slot_mode" > "$state/slot"
+
+      # The first result on the ESP says "started, not finished". From here on, no way out of this
+      # boot -- a hang, a crash, a power cut -- can leave the release looking untested.
+      write_result fail "started $(cat "$state/started-utc"); the self-test did not finish (a hang, a crash or a power loss after this point)" \
+        || echo "nixrescue-selftest: could not write the started record to the ESP" >&2
+
       if [ -n "$slot_device" ] && [ -n "$slot_mounted" ]; then
         add_check slot_resolution ok "device=$slot_device mounted=$slot_mounted" "$(( $(ms_now) - t0 ))"
       else
@@ -75,8 +289,6 @@ let
       else
         add_check ram_copy fail "$ram_reason: the slot was not used through a RAM copy" "$(( $(ms_now) - t0 ))"
       fi
-      slot_label="$(blkid -p -s PART_ENTRY_NAME -o value "$slot_device" 2>/dev/null | head -n1 | tr -d '\r\n')"
-      [ -n "$slot_label" ] || slot_label="$(lsblk -dnro PARTLABEL "$slot_device" 2>/dev/null | head -n1 | tr -d '\r\n')"
 
       # ── drivers the rescue cannot work without ─────────────────────────────────────────────
       t0="$(ms_now)"
@@ -104,43 +316,14 @@ let
         add_check block_devices fail "block devices=$disks active_slot_block=$([ -b "$slot_device" ] && echo yes || echo no)" "$(( $(ms_now) - t0 ))"
       fi
 
-      # ── the ESP that armed this boot ───────────────────────────────────────────────────────
-      # Two passes: first an ESP that carries the transient self-test UKI this boot came from, then
-      # any ESP with a rescue UKI or pointer. A rescue stick that happens to be plugged in must not
-      # win over the ESP that armed this boot. Used for the sealed WiFi credential below and for
-      # the self-test result at the end.
-      find_esp() {
-        local dev fstype m pass marker
-        for pass in selftest rescue; do
-          while IFS=' ' read -r dev fstype; do
-            [ "$fstype" = vfat ] || continue
-            m="$state/esp-probe"
-            mkdir -p "$m"
-            mount -o ro "$dev" "$m" 2>/dev/null || continue
-            if [ "$pass" = selftest ]; then
-              marker="$m/EFI/Linux/nixrescue-selftest.efi"
-            else
-              marker="$m/EFI/Linux/nixrescue.efi"
-            fi
-            if [ -e "$marker" ] || { [ "$pass" = rescue ] && [ -d "$m/EFI/nixrescue" ]; }; then
-              umount "$m"
-              printf '%s' "$dev"
-              return 0
-            fi
-            umount "$m"
-          done < <(lsblk -rno PATH,FSTYPE 2>/dev/null)
-        done
-        return 1
-      }
-
       ${lib.optionalString cfg.wifi.enable ''
-      # ── sealed WiFi credential ─────────────────────────────────────────────────────────────
+      # ── WiFi: the sealed credential, the radio, the connection ─────────────────────────────
       # The reconciler seals the CORBET PSK from sops against this self-test UKI's TPM PCR 11 and
       # writes the credential, the PCR policy public key and the signed PCR policy to the ESP. No
       # plaintext exists on any disk: the unsealed PSK lives in this tmpfs state directory only,
       # is handed to NetworkManager through a 0600 keyfile in /run, and is shredded below.
       #
-      # A failure is reported with its real class in brackets, never as a blanket "stale":
+      # A credential failure is reported with its real class in brackets, never as a blanket "stale":
       #   absent              the ESP carries no complete credential        (re-seal pending)
       #   stale               sealed for another self-test UKI              (re-seal pending)
       #   tpm-changed         sealed on another TPM, or before a TPM clear  (re-seal pending)
@@ -155,6 +338,12 @@ let
       #   decrypt-error       anything else; systemd-creds' own last message is kept verbatim
       # PCR values are measurements, not secrets: the detail carries this boot's PCR 11 and the
       # sealed phase values so a mismatch is diagnosable from the JSON alone.
+      #
+      # The radio is NOT looked up once at the start: a driver binds its firmware asynchronously,
+      # so the netdev and NetworkManager's device appear seconds after udev settled (Elitebook
+      # BE201: the netdev 2 s after the probe, NetworkManager's device 3.6 s after that). The
+      # profile is installed as soon as the credential is unsealed, and the radio gets a bounded
+      # wait of its own.
       t0="$(ms_now)"
       wifi_id=${lib.escapeShellArg cfg.wifi.credentialName}
       wifi_ssid=${lib.escapeShellArg cfg.wifi.ssid}
@@ -163,15 +352,75 @@ let
       wifi_class=""
       wifi_detail=""
       wifi_checked=no
+      wifi_radio=fail
+      wifi_conn=skipped
+      wifi_iface=""
       wifi_plain="$state/wifi/wifi.psk"
       wifi_err="$state/wifi/decrypt.err"
+      wifi_keyfile="/run/NetworkManager/system-connections/$wifi_id.nmconnection"
       wifi_uki_sha=""
-      wifi_iface="$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2 == "wifi" { print $1; exit }')"
+      wifi_configured=no
       mkdir -p "$state/wifi"
+
+      # Wireless hardware the kernel can see on the PCI bus (class 0x0280), whether or not a driver
+      # bound it: "pci <address> <vendor>:<device> sub <vendor>:<device> driver=<name|none>".
+      wifi_pci() {
+        local dev drv
+        for dev in /sys/bus/pci/devices/*; do
+          case "$(cat "$dev/class" 2>/dev/null)" in 0x0280*) ;; *) continue ;; esac
+          drv="$(readlink "$dev/driver" 2>/dev/null)"
+          printf 'pci %s %s:%s sub %s:%s driver=%s; ' "''${dev##*/}" \
+            "$(cat "$dev/vendor" 2>/dev/null)" "$(cat "$dev/device" 2>/dev/null)" \
+            "$(cat "$dev/subsystem_vendor" 2>/dev/null)" "$(cat "$dev/subsystem_device" 2>/dev/null)" \
+            "''${drv##*/}"
+        done
+      }
+      # The first wireless netdev the kernel created.
+      wifi_netdev() {
+        local d
+        for d in /sys/class/net/*; do
+          [ -e "$d/phy80211" ] || [ -d "$d/wireless" ] || continue
+          printf '%s' "''${d##*/}"
+          return 0
+        done
+        return 1
+      }
+      # "<device> <state>" of the first WiFi device NetworkManager may use (unmanaged ones are
+      # someone else's, e.g. an access point).
+      wifi_nm_device() {
+        local dev type st
+        while IFS=: read -r dev type st; do
+          [ "$type" = wifi ] || continue
+          [ "$st" = unmanaged ] && continue
+          printf '%s %s\n' "$dev" "$st"
+          return 0
+        done < <(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null)
+        return 1
+      }
+      # Why no usable radio appeared, from the kernel's side: the hardware and its driver binding,
+      # the wireless modules, rfkill, NetworkManager, and the last wireless kernel messages.
+      wifi_diagnostics() {
+        local mods="" m r rf="" kmsg
+        for m in cfg80211 mac80211 iwlwifi iwlmld iwlmvm; do
+          [ -d "/sys/module/$m" ] && mods="$mods $m"
+        done
+        for r in /sys/class/rfkill/rfkill*; do
+          [ -r "$r/type" ] || continue
+          rf="$rf $(cat "$r/type"):soft=$(cat "$r/soft" 2>/dev/null),hard=$(cat "$r/hard" 2>/dev/null)"
+        done
+        kmsg="$(dmesg 2>/dev/null | grep -i -E 'iwl|80211|regulatory|wlan|wlp|hwsim|Direct firmware load|firmware: failed' \
+          | tail -n 8 | sed 's/^\[[^]]*\] *//' | tr '\n' '|' | cut -c1-900)"
+        printf 'hardware: %s modules:%s; rfkill:%s; netdev: %s; NetworkManager: %s; kernel: %s' \
+          "$(wifi_pci | sed 's/; $//')" "''${mods:- none}" "''${rf:- none}" "$(wifi_netdev || echo none)" \
+          "$(systemctl is-active NetworkManager.service 2>&1 | head -n1) $(nmcli -t -f DEVICE,TYPE,STATE device 2>&1 | tr '\n' ' ' | cut -c1-200)" \
+          "''${kmsg:-no wireless messages}"
+      }
+
       if esp_device="$(find_esp)"; then
         wifi_mount="$state/wifi-esp"
         mkdir -p "$wifi_mount"
         if mount -o ro "$esp_device" "$wifi_mount" 2>/dev/null; then
+          [ -d "$wifi_mount$wifi_dir" ] && wifi_configured=yes
           for f in "$wifi_id.cred" "$wifi_id.pcr-public-key.pem" "$wifi_id.pcr-signature.json" "$wifi_id.seal.json"; do
             if [ -r "$wifi_mount$wifi_dir/$f" ]; then
               cp "$wifi_mount$wifi_dir/$f" "$state/wifi/$f"
@@ -240,54 +489,95 @@ let
         fi
         wifi_detail="$wifi_detail; systemd-creds: ''${err:-no message}"
       }
-      if [ -z "$wifi_iface" ] && [ ! -r "$state/wifi/$wifi_id.cred" ]; then
-        # A machine with no WiFi hardware and no sealed credential (srv's wired rescue) has no
-        # WiFi work to do. The check is omitted rather than failed; the network check still runs
-        # over the wired NIC. The shared release is therefore safe on every host.
-        wifi_detail="no WiFi interface and no sealed credential"
-      elif [ ! -r "$state/wifi/$wifi_id.cred" ] \
-        || [ ! -r "$state/wifi/$wifi_id.pcr-public-key.pem" ] \
-        || [ ! -r "$state/wifi/$wifi_id.pcr-signature.json" ]; then
+
+      if [ "$wifi_configured" = no ]; then
+        # The reconciler creates the credential directory only on hosts it seals for. A host
+        # without it (srv's wired rescue) has no WiFi work to do, whatever radios it carries. The
+        # checks are omitted rather than failed; the network check still runs over the wired NIC.
+        # The shared release is therefore safe on every host.
+        echo "nixrescue-selftest: wifi checks skipped (the ESP has no $wifi_dir: WiFi is not configured for this host)" >&2
+      else
         wifi_checked=yes
-        wifi_class=absent
-        wifi_detail="WiFi credential absent — re-seal pending [absent]: the ESP carries no complete sealed credential in $wifi_dir"
-      elif SYSTEMD_LOG_LEVEL=debug systemd-creds decrypt --tpm2-device=auto --name="$wifi_id" \
-          --tpm2-public-key="$state/wifi/$wifi_id.pcr-public-key.pem" \
-          --tpm2-signature="$state/wifi/$wifi_id.pcr-signature.json" \
-          "$state/wifi/$wifi_id.cred" "$wifi_plain" 2>"$wifi_err"; then
-        wifi_checked=yes
-        wifi_ok=ok
-        wifi_detail="unsealed ESP:$wifi_dir/$wifi_id.cred for SSID $wifi_ssid"
-        if [ -n "$wifi_iface" ]; then
-          wifi_keyfile="/run/NetworkManager/system-connections/$wifi_id.nmconnection"
+
+        # 1. The credential.
+        if [ ! -r "$state/wifi/$wifi_id.cred" ] \
+          || [ ! -r "$state/wifi/$wifi_id.pcr-public-key.pem" ] \
+          || [ ! -r "$state/wifi/$wifi_id.pcr-signature.json" ]; then
+          wifi_class=absent
+          wifi_detail="WiFi credential absent — re-seal pending [absent]: the ESP carries no complete sealed credential in $wifi_dir"
+        elif SYSTEMD_LOG_LEVEL=debug systemd-creds decrypt --tpm2-device=auto --name="$wifi_id" \
+            --tpm2-public-key="$state/wifi/$wifi_id.pcr-public-key.pem" \
+            --tpm2-signature="$state/wifi/$wifi_id.pcr-signature.json" \
+            "$state/wifi/$wifi_id.cred" "$wifi_plain" 2>"$wifi_err"; then
+          wifi_ok=ok
+          wifi_detail="unsealed ESP:$wifi_dir/$wifi_id.cred for SSID $wifi_ssid"
+          # The profile goes in now, whether or not the radio is up yet. It is activated
+          # explicitly below (autoconnect off) so every attempt and its error are on record.
           install -d -m 0700 /run/NetworkManager/system-connections
           rm -f "$wifi_keyfile"
           install -m 0600 /dev/null "$wifi_keyfile"
           {
-            printf '[connection]\nid=%s\ntype=wifi\nautoconnect=true\nautoconnect-priority=100\n\n' "$wifi_id"
+            printf '[connection]\nid=%s\ntype=wifi\nautoconnect=false\n\n' "$wifi_id"
             printf '[wifi]\nmode=infrastructure\nssid=%s\n\n' "$wifi_ssid"
             printf '[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n\n' "$(cat "$wifi_plain")"
             printf '[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n'
           } > "$wifi_keyfile"
-          if nmcli connection reload >/dev/null 2>&1 \
-            && nmcli --wait ${toString cfg.wifi.connectTimeoutSec} connection up "$wifi_id" \
-              >/dev/null 2>"$state/wifi/nmcli.err"; then
-            wifi_detail="$wifi_detail; NetworkManager connected $wifi_iface"
-          else
-            wifi_ok=fail
-            wifi_detail="WiFi credential unsealed but NetworkManager could not connect on $wifi_iface ($(tail -n1 "$state/wifi/nmcli.err" 2>/dev/null || true))"
-          fi
+          nmcli connection reload > /dev/null 2>&1 || true
         else
-          wifi_detail="$wifi_detail; no WiFi interface is present"
+          wifi_classify
         fi
-      else
-        wifi_checked=yes
-        wifi_classify
-      fi
-      if [ "$wifi_checked" = yes ]; then
         add_check wifi_credential "$wifi_ok" "$wifi_detail" "$(( $(ms_now) - t0 ))"
-      else
-        echo "nixrescue-selftest: wifi_credential skipped ($wifi_detail)" >&2
+
+        # 2. The radio: the kernel's netdev and a NetworkManager device that is not "unavailable"
+        # (an unavailable device has no supplicant yet or is rfkill-blocked).
+        t0="$(ms_now)"
+        rfkill_before="$(for r in /sys/class/rfkill/rfkill*; do [ "$(cat "$r/type" 2>/dev/null)" = wlan ] && printf '%s:soft=%s,hard=%s ' "''${r##*/}" "$(cat "$r/soft")" "$(cat "$r/hard")"; done)"
+        rfkill unblock wifi > /dev/null 2>&1 || true
+        nmcli radio wifi on > /dev/null 2>&1 || true
+        wifi_state=""
+        deadline=$(( $(date +%s) + ${toString cfg.wifi.interfaceWaitSec} ))
+        while :; do
+          if line="$(wifi_nm_device)"; then
+            wifi_iface="''${line%% *}"
+            wifi_state="''${line#* }"
+            if [ "$wifi_state" != unavailable ]; then wifi_radio=ok; break; fi
+          fi
+          [ "$(date +%s)" -ge "$deadline" ] && break
+          sleep 1
+        done
+        if [ "$wifi_radio" = ok ]; then
+          wifi_driver="$(readlink "/sys/class/net/$wifi_iface/device/driver" 2>/dev/null)"
+          add_check wifi_interface ok "$wifi_iface driver=''${wifi_driver##*/} firmware: $(wifi_firmware_loaded || true) NetworkManager state=$wifi_state; rfkill before: ''${rfkill_before:-none}" "$(( $(ms_now) - t0 ))"
+        else
+          add_check wifi_interface fail "no usable WiFi interface within ${toString cfg.wifi.interfaceWaitSec}s (NetworkManager device: ''${wifi_iface:-none} ''${wifi_state:-}; rfkill before: ''${rfkill_before:-none}); $(wifi_diagnostics)" "$(( $(ms_now) - t0 ))"
+        fi
+
+        # 3. The connection: retried until the budget is spent, because the first attempt can
+        # precede the first scan that sees the SSID.
+        if [ "$wifi_ok" = ok ] && [ "$wifi_radio" = ok ]; then
+          t0="$(ms_now)"
+          wifi_conn=fail
+          attempts=0
+          connect_deadline=$(( $(date +%s) + ${toString cfg.wifi.connectTimeoutSec} ))
+          while :; do
+            remaining=$(( connect_deadline - $(date +%s) ))
+            [ "$remaining" -gt 0 ] || break
+            [ "$remaining" -le 20 ] || remaining=20
+            attempts=$((attempts + 1))
+            nmcli device wifi rescan ifname "$wifi_iface" > /dev/null 2>&1 || true
+            if nmcli --wait "$remaining" connection up "$wifi_id" ifname "$wifi_iface" \
+              > /dev/null 2>"$state/wifi/nmcli.err"; then
+              wifi_conn=ok
+              break
+            fi
+            sleep 2
+          done
+          if [ "$wifi_conn" = ok ]; then
+            add_check wifi_connect ok "NetworkManager connected $wifi_iface to $wifi_ssid (attempt $attempts)" "$(( $(ms_now) - t0 ))"
+          else
+            add_check wifi_connect fail "NetworkManager could not connect $wifi_iface to $wifi_ssid in ${toString cfg.wifi.connectTimeoutSec}s ($attempts attempts): $(tail -n1 "$state/wifi/nmcli.err" 2>/dev/null)" "$(( $(ms_now) - t0 ))"
+          fi
+        fi
       fi
       ''}
 
@@ -299,10 +589,12 @@ let
       net_ok=fail
       net_detail="no global IPv4 address appeared"
       ${lib.optionalString cfg.wifi.enable ''
-      if [ "$wifi_checked" = yes ] && [ "$wifi_ok" != ok ]; then
-        if [ -n "$wifi_class" ]; then
-          net_detail="$net_detail (WiFi credential not unsealed: $wifi_class)"
-        else
+      if [ "$wifi_checked" = yes ]; then
+        if [ "$wifi_ok" != ok ]; then
+          net_detail="$net_detail (WiFi credential not unsealed: ''${wifi_class:-unknown})"
+        elif [ "$wifi_radio" != ok ]; then
+          net_detail="$net_detail (WiFi: no usable interface)"
+        elif [ "$wifi_conn" != ok ]; then
           net_detail="$net_detail (WiFi unsealed but not connected)"
         fi
       fi
@@ -323,8 +615,8 @@ let
       ${lib.optionalString cfg.wifi.enable ''
       # The credential has served its one purpose: drop the NetworkManager profile and the
       # decrypted PSK now. The ESP keeps only the TPM-sealed ciphertext.
-      nmcli connection delete "$wifi_id" >/dev/null 2>&1 || true
-      rm -f "/run/NetworkManager/system-connections/$wifi_id.nmconnection"
+      nmcli connection delete "$wifi_id" > /dev/null 2>&1 || true
+      rm -f "$wifi_keyfile"
       shred -u "$wifi_plain" 2>/dev/null || rm -f "$wifi_plain"
       rm -f "$state/wifi/decrypt.err" "$state/wifi/nmcli.err" \
         "$state/wifi/$wifi_id.cred" "$state/wifi/$wifi_id.pcr-public-key.pem" \
@@ -342,79 +634,50 @@ let
       done
       add_check sshd "$ssh_ok" "$(systemctl is-active sshd.service 2>&1 | head -n1)" "$(( $(ms_now) - t0 ))"
 
-      # ── write the JSON result to the ESP ──────────────────────────────────────────────────
-      release_digest="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^image-sha256=//p' || true)"
-      case "$release_digest" in *[!0-9a-f]*|"") release_digest=unknown ;; esac
-      [ "''${#release_digest}" -eq 64 ] || release_digest=unknown
-      release_size="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^image-size=//p' || true)"
-      [ -n "$release_size" ] || release_size=0
-      init_path="$(${cfg.releaseInfoCommand} 2>/dev/null | sed -n 's/^init=//p' || true)"
-
+      # ── the ESP accepts the result ─────────────────────────────────────────────────────────
+      # Prove the result directory accepts a write BEFORE the JSON claims it did. The probe is
+      # removed at once; a full ESP or a read-only remount fails here, not in the evidence.
       t0="$(ms_now)"
       esp_detail=""
-      esp_ok=fail
       if esp_device="$(find_esp)"; then
         esp_mount="$state/esp"
         mkdir -p "$esp_mount"
         if mount -o rw "$esp_device" "$esp_mount" 2>/dev/null; then
           target_dir="$esp_mount${cfg.resultsDir}"
-          # Prove the result directory accepts a write BEFORE the JSON claims it did. The probe is
-          # removed at once; a full ESP or a read-only remount fails here, not in the evidence.
           if mkdir -p "$target_dir" 2>/dev/null \
             && printf 'nixrescue-selftest probe\n' > "$target_dir/.selftest-probe" 2>/dev/null \
             && sync "$target_dir/.selftest-probe" 2>/dev/null; then
             rm -f "$target_dir/.selftest-probe"
-            esp_ok=ok
             esp_detail="$esp_device:${cfg.resultsDir}/$release_digest.json"
+            add_check esp_write ok "$esp_detail" "$(( $(ms_now) - t0 ))"
           else
-            esp_detail="the ESP accepted no write at ${cfg.resultsDir}"
-          fi
-          add_check esp_write "$esp_ok" "$esp_detail" "$(( $(ms_now) - t0 ))"
-
-          if [ "$esp_ok" = ok ]; then
-            checks_json="$(jq -Rn '[inputs | split("\t") | {key: .[0], value: {ok: (.[1] == "ok"), ms: (.[3] | tonumber), detail: .[2]}}] | from_entries' < "$checks")"
-            finished_utc="$(date -u +%FT%TZ)"
-            duration_ms="$(( $(ms_now) - start_ms ))"
-            if [ "$overall" = ok ]; then passed=true; else passed=false; fi
-            jq -cn \
-              --arg schema "nixrescue-selftest-v1" \
-              --arg release "$release_digest" \
-              --argjson release_size "$release_size" \
-              --arg init "$init_path" \
-              --arg started "$started_utc" \
-              --arg finished "$finished_utc" \
-              --argjson duration_ms "$duration_ms" \
-              --argjson passed "$passed" \
-              --arg slot_device "$slot_device" \
-              --arg slot_label "$slot_label" \
-              --arg slot_mode "$slot_mode" \
-              --arg boot_id "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" \
-              --argjson checks "$checks_json" \
-              '{schema: $schema, release: $release, release_size: $release_size, init: $init,
-                started: $started, finished: $finished, duration_ms: $duration_ms, passed: $passed,
-                slot: {device: $slot_device, label: $slot_label, mode: $slot_mode}, boot_id: $boot_id,
-                checks: $checks}' > "$target_dir/.$release_digest.json.tmp"
-            sync "$target_dir/.$release_digest.json.tmp" 2>/dev/null || true
-            mv -f "$target_dir/.$release_digest.json.tmp" "$target_dir/$release_digest.json" || true
-            sync
+            add_check esp_write fail "the ESP accepted no write at ${cfg.resultsDir}" "$(( $(ms_now) - t0 ))"
           fi
           umount "$esp_mount" 2>/dev/null || true
         else
-          esp_detail="could not mount $esp_device read-write"
-          add_check esp_write "$esp_ok" "$esp_detail" "$(( $(ms_now) - t0 ))"
+          add_check esp_write fail "could not mount $esp_device read-write" "$(( $(ms_now) - t0 ))"
         fi
       else
-        esp_detail="no vfat ESP carrying the rescue entry was found"
-        add_check esp_write "$esp_ok" "$esp_detail" "$(( $(ms_now) - t0 ))"
+        add_check esp_write fail "no vfat ESP carrying the rescue entry was found" "$(( $(ms_now) - t0 ))"
       fi
 
-      summary="nixrescue-selftest: RESULT passed=$([ "$overall" = ok ] && echo true || echo false) release=$release_digest json=''${esp_detail:-none}"
+      # From here the deadline must not replace the result: the final write is under way.
+      touch "$state/finished"
+      if write_result ok "every check ran to its end"; then
+        overall=true
+        cut -f2 "$checks" | grep -qvx ok && overall=false
+      else
+        overall=false
+        esp_detail="none (the result could not be written)"
+      fi
+
+      summary="nixrescue-selftest: RESULT passed=$overall release=$release_digest json=''${esp_detail:-none}"
       printf '%s\n' "$summary" > /dev/console 2>/dev/null || true
       [ -c /dev/ttyS0 ] && printf '%s\n' "$summary" > /dev/ttyS0 2>/dev/null || true
       printf '%s\n' "$summary"
 
-      sync
-      ${cfg.rebootCommand} || { echo "nixrescue-selftest: reboot command failed; forcing one" >&2; echo b > /proc/sysrq-trigger; }
+      write_evidence "finished passed=$overall" || echo "nixrescue-selftest: could not write the boot log to the ESP" >&2
+      leave
     '';
   };
 in
@@ -438,11 +701,13 @@ in
 
     timeoutSec = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 180;
+      default = 240;
       description = ''
-        The hard bound. A stage-1 watchdog reboots if the initrd still runs at this monotonic
-        uptime, and a stage-2 timer (`OnBootSec`) reboots if the system is still up this long after
-        boot. The normal self-test finishes far earlier and reboots itself.
+        The hard bound, counted from boot. A stage-1 watchdog resets the machine if the initrd still
+        runs at this monotonic uptime, and a stage-2 timer (`OnBootSec`, started at sysinit) writes a
+        failed result with the checks recorded so far and reboots. The normal self-test finishes far
+        earlier and reboots itself; the bound covers the boot itself (about a minute on a laptop
+        with a RAM copy) plus every check's own wait.
       '';
     };
 
@@ -467,7 +732,19 @@ in
     resultsDir = lib.mkOption {
       type = lib.types.str;
       default = "/EFI/nixrescue/selftest";
-      description = "Directory on the ESP that receives one `<release>.json` per self-test boot.";
+      description = ''
+        Directory on the ESP that receives one `<release>.json` per self-test boot, plus the boot
+        log of the most recent self-test as `<release>.log`.
+      '';
+    };
+
+    evidenceLogBytes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 2097152;
+      description = ''
+        Upper bound for the boot log the self-test leaves on the ESP (the newest bytes are kept).
+        Only one log exists at a time; logs of other releases are removed.
+      '';
     };
 
     releaseInfoCommand = lib.mkOption {
@@ -483,7 +760,17 @@ in
     rebootCommand = lib.mkOption {
       type = lib.types.str;
       default = "systemctl reboot -ff --no-block";
-      description = "How the self-test leaves the machine. The watchdog is the backstop.";
+      description = "How the self-test leaves the machine. The SysRq backstop and the deadlines stand behind it.";
+    };
+
+    rebootBackstopSec = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 30;
+      description = ''
+        If the machine is still running this long after the self-test asked for the reboot, a
+        detached process forces SysRq b: an immediate reset that skips the driver shutdown hooks
+        an orderly reboot can hang in.
+      '';
     };
 
     wifi = {
@@ -521,10 +808,19 @@ in
         description = "Directory on the ESP that carries the sealed credential and its PCR policy.";
       };
 
+      interfaceWaitSec = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 30;
+        description = ''
+          How long the radio may take to appear as a usable NetworkManager device. The driver loads
+          its firmware asynchronously, so the interface exists only seconds after udev settled.
+        '';
+      };
+
       connectTimeoutSec = lib.mkOption {
         type = lib.types.ints.positive;
         default = 30;
-        description = "How long NetworkManager may take to activate the WiFi profile before the check fails.";
+        description = "The whole budget for NetworkManager to activate the WiFi profile (retried within it).";
       };
     };
   };
@@ -546,7 +842,7 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         TimeoutStartSec = cfg.timeoutSec + 60;
-        ExecStart = "${selftestScript}/bin/nixrescue-selftest";
+        ExecStart = "${selftestScript}/bin/nixrescue-selftest run";
         StandardOutput = "journal+console";
         StandardError = "journal+console";
       };
@@ -577,24 +873,29 @@ in
     };
 
     # Stage-2 half: fires `timeoutSec` after BOOT (CLOCK_MONOTONIC includes stage 1), so a hang
-    # anywhere after switch-root still ends in a reboot.
+    # anywhere after switch-root still ends in a recorded failure and a reboot. Neither unit waits
+    # for basic.target: the timer is started at sysinit, so a stage-2 boot that never gets further
+    # is bounded too.
     systemd.services.nixrescue-selftest-deadline = {
       description = "nixrescue self-test: hard deadline in stage 2";
-      unitConfig.ConditionKernelCommandLine = cfg.kernelOption;
+      unitConfig = {
+        ConditionKernelCommandLine = cfg.kernelOption;
+        DefaultDependencies = false;
+      };
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${pkgs.writeShellScript "nixrescue-selftest-deadline" ''
-          set +e
-          echo "nixrescue-selftest: hard deadline ${toString cfg.timeoutSec}s reached in stage 2; rebooting" > /dev/console
-          sync
-          ${cfg.rebootCommand} || echo b > /proc/sysrq-trigger
-        ''}";
+        ExecStart = "${selftestScript}/bin/nixrescue-selftest deadline";
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
       };
     };
 
     systemd.timers.nixrescue-selftest-deadline = {
-      unitConfig.ConditionKernelCommandLine = cfg.kernelOption;
-      wantedBy = [ "timers.target" ];
+      unitConfig = {
+        ConditionKernelCommandLine = cfg.kernelOption;
+        DefaultDependencies = false;
+      };
+      wantedBy = [ "sysinit.target" ];
       timerConfig = {
         OnBootSec = cfg.timeoutSec;
         AccuracySec = "1s";
@@ -607,6 +908,10 @@ in
         assertion = !cfg.wifi.enable
           || (lib.hasPrefix "/" cfg.wifi.credentialDir && !(lib.hasInfix ".." cfg.wifi.credentialDir));
         message = "nixrescue.selftest.wifi.credentialDir must be an absolute safe path within the ESP";
+      }
+      {
+        assertion = lib.hasPrefix "/" cfg.resultsDir && !(lib.hasInfix ".." cfg.resultsDir);
+        message = "nixrescue.selftest.resultsDir must be an absolute safe path within the ESP";
       }
     ];
   }

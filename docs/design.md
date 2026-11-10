@@ -163,6 +163,52 @@ boots the built UKI through TCG-enabled OVMF on swtpm, asserts that the measured
 predicted `ready` value and that the credential unseals, then boots once more against a seal
 whose prediction stops a phase short and asserts the `pcr-policy-mismatch` class.
 
+### The radio and the connection
+
+The second hardware self-test (Elitebook, release 45c46252, 2026-11-10) unsealed the credential
+and still reported `no WiFi interface is present`. The self-test looked the interface up once, at
+its start, with `nmcli ... | awk ...`, and `awk` was on neither the script's PATH (its
+`runtimeInputs`) nor the unit's default PATH (coreutils, findutils, grep, sed, systemd): the lookup
+was always empty, so the unsealed PSK never became a NetworkManager profile. shellcheck cannot see
+a missing command, and the VM had no radio, so nothing exercised that branch. Two further defects
+sat behind it: the interface was sampled once although a WiFi driver binds its firmware
+asynchronously (on that laptop the netdev appears 2 s after the probe, NetworkManager's device
+3.6 s after that), and the profile was only written if an interface had been seen.
+
+Now the script uses no `awk`, and a `tools` check resolves every command it calls, so a missing
+one is a named failure. The profile is installed as soon as the credential is unsealed. The radio
+gets its own bounded wait (`wifi.interfaceWaitSec`), and the connection is activated explicitly
+and retried within `wifi.connectTimeoutSec`. Three checks report the three steps:
+`wifi_credential`, `wifi_interface` and `wifi_connect`. When no usable radio appears,
+`wifi_interface` carries the evidence: the wireless PCI functions and their driver binding, the
+wireless modules, rfkill, NetworkManager's view and the last wireless kernel messages. The WiFi
+checks run when this host's ESP carries the credential directory, which the reconciler creates
+only where it seals; a host without it skips them, whatever radios it has. The VM test has no
+wired NIC and gets two `mac80211_hwsim` radios 8 s after the credential was sealed. One of them is
+a hostapd access point with the sealed PSK and DHCP, so the network check passes only over WiFi.
+
+## Self-test fail-safe
+
+Every way out of a self-test boot leaves a result and a reboot, with no human:
+
+| What goes wrong | What ends the boot | What is recorded |
+|---|---|---|
+| a check fails | the self-test itself | the result, `passed=false` |
+| hang or crash after the self-test started | stage-2 deadline (`timeoutSec`, 240 s after boot) | the "started, not finished" result written first, then the deadline's result with every check recorded so far and `completed: false` |
+| hang before the self-test starts | stage-2 deadline (its timer starts at sysinit) | the deadline's result, `completed: false` |
+| hang in the initrd | stage-1 deadline, SysRq b | the main's arm tool: the one-shot was consumed but the release's result is unchanged, so it writes a synthetic failed result |
+| reboot(2) hangs in a driver's shutdown hook | a detached SysRq b after `rebootBackstopSec` (30 s) | already written |
+| kernel panic | `panic=10` on the self-test UKI's command line | started record, or the arm tool's synthetic result |
+| hard lockup | the hardware watchdog (`systemd.watchdog_sec=60`, the Intel TCO on laptops) | as above |
+
+The boot's journal (kernel messages included, at most `evidenceLogBytes`) is written next to the
+JSON as `<release>.log`, so the next failure is diagnosable from the ESP; logs of other releases
+are removed. The self-test's command line lives in `lib/selftest-kernel-params.nix`, shared by
+`mkRelease` and the VM test. The VM test's third boot holds the self-test before it starts and
+asserts that the deadline alone writes the failed result and resets the VM. Its first boot asserts
+that PID 1 armed the emulated i6300esb watchdog even though the watchdog's driver loaded after
+PID 1 started.
+
 ## Firmware: curated, not the whole redistributable set
 
 `hardware.enableRedistributableFirmware = true` hands the kernel the entire upstream

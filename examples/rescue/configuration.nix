@@ -103,6 +103,9 @@
   # names, since both accumulate into the same option.
   hardware.enableRedistributableFirmware = false;
   hardware.firmware = [ curatedFirmware ];
+  # cfg80211's regulatory database (a few KiB). Without it the kernel falls back to the world
+  # domain and every WiFi channel the firmware's own location data has not opened is passive-scan.
+  hardware.wirelessRegulatoryDatabase = true;
 
   # No bootloader here -- registering an ESP entry is a boot-arbitration module's domain, never
   # this project's (see ../../modules/nixrescue.nix's own SCOPE comment). The exported
