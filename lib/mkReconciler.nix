@@ -434,6 +434,21 @@ let
         sync "$slots_file" 2>/dev/null || true
       }
 
+      # A recorded B/C result belongs to the release the record names, never to whatever bytes sit
+      # in the slot now. When the record names another release (or none), the slot holds a release
+      # that has not been tested: a write that died after dd but before the record was saved (the
+      # next run then found the new release in the slot and kept the older release's "pass" for it,
+      # although B never ran), a changed declaration, a medium whose state was lost. The old results
+      # do not carry over. Returns 0 when it forgot something, so the caller can announce B for the
+      # new release.
+      forget_results_of_other_release() {
+        local sdev="$1"
+        [ "''${REC_REL[$sdev]:--}" != "$expected_image_sha256" ] || return 1
+        REC_B[$sdev]=none
+        REC_C[$sdev]=none
+        return 0
+      }
+
       stage_ukis() {
         mkdir -p "$staged_dir"
         ${if signEnabled then ''
@@ -784,9 +799,27 @@ let
         save_slot_state
         ''}
       else
+        # The slot already holds the declared release (an earlier run wrote it and died before the
+        # record was saved). What the record says about B and C was measured on another release.
         target_slot="$matching_slot"
+        ${if stVm != null && !stVmGate then ''
+        if forget_results_of_other_release "$target_slot"; then release_changed=yes; else release_changed=no; fi
+        '' else ''
+        forget_results_of_other_release "$target_slot" || true
+        ''}
         REC_REL[$target_slot]="$expected_image_sha256"
         REC_HEAD[$target_slot]="$(head_hash_of "$target_slot")"
+        ${lib.optionalString (stVm != null && !stVmGate) ''
+        # In-place: no gate in front of publication (the old slot is already gone), but B still has
+        # to run for THIS release and be recorded. Announce it as the fresh write path does.
+        if [ "$release_changed" = yes ]; then
+          target_label="$(partlabel_of "$target_slot")"
+          stage_ukis
+          write_pending "$target_slot" "$target_label"
+          REC_B[$target_slot]=pending
+          save_slot_state
+        fi
+        ''}
         ${lib.optionalString stVmGate ''
         target_label="$(partlabel_of "$target_slot")"
         if [ "''${REC_B[$target_slot]:-none}" != pass ]; then

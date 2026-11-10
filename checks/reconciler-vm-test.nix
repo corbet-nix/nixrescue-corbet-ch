@@ -1,9 +1,9 @@
 { pkgs, lib, mkReconciler }:
 
 let
-  mkFakeUki = name: initPath: metadata:
+  mkFakeUki = name: initPath: metadata: extraCmdline:
     pkgs.runCommand "${name}.efi" { nativeBuildInputs = [ pkgs.binutils ]; } ''
-      printf 'init=${initPath} nixrescue.imageSha256=%s nixrescue.imageSize=%s\0' \
+      printf 'init=${initPath} nixrescue.imageSha256=%s nixrescue.imageSize=%s${extraCmdline}\0' \
         "$(cat ${metadata}/image-sha256)" "$(cat ${metadata}/image-size)" > cmdline
       objcopy --add-section .cmdline=cmdline \
         ${pkgs.systemd}/lib/systemd/boot/efi/linuxx64.efi.stub "$out"
@@ -27,12 +27,15 @@ let
         sha256sum ${image} | cut -d' ' -f1 > "$out/image-sha256"
         stat -c%s ${image} > "$out/image-size"
       '';
-      uki = mkFakeUki name initPath metadata;
+      uki = mkFakeUki name initPath metadata "";
+      # The self-test entry: the same release plus the option the reconciler requires.
+      ukiSelftest = mkFakeUki "${name}-selftest" initPath metadata " nixrescue.selftest";
     in
     pkgs.runCommand "${name}-release" { } ''
       mkdir -p "$out"
       ln -s ${image} "$out/image"
       ln -s ${uki} "$out/uki.efi"
+      ln -s ${ukiSelftest} "$out/uki-selftest.efi"
       ln -s ${metadata}/image-sha256 "$out/image-sha256"
       ln -s ${metadata}/image-size "$out/image-size"
       printf '%s\n' '${initPath}' > "$out/init-path"
@@ -96,6 +99,49 @@ let
       dbCert = "${testPki}/db.pem";
     };
   };
+
+  # The B bookkeeping reconcilers. The B command is never run here (it needs QEMU); these checks
+  # prove what the reconciler records and announces, which is what decides whether B runs at all.
+  neverRun = { command = "${pkgs.coreutils}/bin/false"; };
+
+  # An in-place (one-slot) medium: B is recorded evidence, publication does not wait for it.
+  bSingleReconciler = mkReconciler {
+    inherit pkgs;
+    name = "bstatus-single-vm-test";
+    release = newRelease;
+    slots = [ "/dev/disk/by-partlabel/nixrescue-test-bstatus" ];
+    updateMode = "in-place";
+    espMountPoint = "/mnt/nixrescue-test-bstatus-esp";
+    espFileName = "nixrescue-test-bstatus.efi";
+    historyKeep = 1;
+    signing = {
+      enable = true;
+      dbKey = "${testPki}/db.key";
+      dbCert = "${testPki}/db.pem";
+    };
+    selfTest.vmTest = neverRun;
+  };
+
+  # An atomic A/B/C medium: B gates publication of the new UKI and the pointer.
+  bGateReconciler = mkReconciler {
+    inherit pkgs;
+    name = "bstatus-gate-vm-test";
+    release = newRelease;
+    slots = [
+      "/dev/disk/by-partlabel/nixrescue-test-gate-a"
+      "/dev/disk/by-partlabel/nixrescue-test-gate-b"
+      "/dev/disk/by-partlabel/nixrescue-test-gate-c"
+    ];
+    espMountPoint = "/mnt/nixrescue-test-gate-esp";
+    espFileName = "nixrescue-test-gate.efi";
+    historyKeep = 3;
+    signing = {
+      enable = true;
+      dbKey = "${testPki}/db.key";
+      dbCert = "${testPki}/db.pem";
+    };
+    selfTest.vmTest = neverRun;
+  };
 in
 pkgs.testers.nixosTest {
   name = "nixrescue-reconciler-modes";
@@ -111,6 +157,8 @@ pkgs.testers.nixosTest {
       pkgs.util-linux
       reconciler
       singleReconciler
+      bSingleReconciler
+      bGateReconciler
     ];
     virtualisation.memorySize = 768;
     system.stateVersion = lib.trivial.release;
@@ -251,5 +299,126 @@ pkgs.testers.nixosTest {
         machine.succeed("${lib.getExe singleReconciler} ${newRelease}")
         after = machine.succeed("sha256sum /dev/disk/by-partlabel/nixrescue-test-single /mnt/nixrescue-test-single-esp/EFI/Linux/nixrescue-test-single.efi")
         assert before == after
+
+    # ── B bookkeeping across releases ────────────────────────────────────────────────────────────
+    # A slot record said "pass" for a release that B never ran for. Earlier runs had written the new
+    # image and died at the verifier BEFORE the record was saved; the next run found the declared
+    # release already in the slot, and kept the older release's B result while overwriting only the
+    # release column. A recorded result belongs to the release the record names. A different release
+    # is untested: reset B and C, and announce B (pending-b) so that it actually runs.
+    def bstatus_slots(state):
+        # tab-separated: device, release, B, C, head hash of the slot
+        return [l.split("\t") for l in machine.succeed("cat /var/lib/nixrescue/%s/slots" % state).splitlines()]
+
+    new_digest = machine.succeed("cat ${newRelease}/image-sha256").strip()
+
+    with subtest("create the in-place and the atomic media the B bookkeeping checks use"):
+        machine.succeed("""
+          set -euo pipefail
+          truncate -s 192M /tmp/rescue-bstatus.img
+          sgdisk -o /tmp/rescue-bstatus.img
+          sgdisk -n 1:0:+64M -t 1:ef00 -c 1:nixrescue-test-bstatus-esp /tmp/rescue-bstatus.img
+          sgdisk -n 2:0:+64M -t 2:8300 -c 2:nixrescue-test-bstatus /tmp/rescue-bstatus.img
+          losetup --find --show --partscan /tmp/rescue-bstatus.img > /tmp/rescue-bstatus-loop
+          truncate -s 320M /tmp/rescue-gate.img
+          sgdisk -o /tmp/rescue-gate.img
+          sgdisk -n 1:0:+64M -t 1:ef00 -c 1:nixrescue-test-gate-esp /tmp/rescue-gate.img
+          sgdisk -n 2:0:+64M -t 2:8300 -c 2:nixrescue-test-gate-a /tmp/rescue-gate.img
+          sgdisk -n 3:0:+64M -t 3:8300 -c 3:nixrescue-test-gate-b /tmp/rescue-gate.img
+          sgdisk -n 4:0:+64M -t 4:8300 -c 4:nixrescue-test-gate-c /tmp/rescue-gate.img
+          losetup --find --show --partscan /tmp/rescue-gate.img > /tmp/rescue-gate-loop
+          udevadm settle
+          mkfs.vfat -F32 /dev/disk/by-partlabel/nixrescue-test-bstatus-esp
+          mkfs.vfat -F32 /dev/disk/by-partlabel/nixrescue-test-gate-esp
+          mkdir -p /mnt/nixrescue-test-bstatus-esp /mnt/nixrescue-test-gate-esp
+          mount /dev/disk/by-partlabel/nixrescue-test-bstatus-esp /mnt/nixrescue-test-bstatus-esp
+          mount /dev/disk/by-partlabel/nixrescue-test-gate-esp /mnt/nixrescue-test-gate-esp
+          mkdir -p /mnt/nixrescue-test-bstatus-esp/EFI/Linux /mnt/nixrescue-test-gate-esp/EFI/Linux
+        """)
+
+    with subtest("in-place: a B pass recorded for an older release does not survive a release change"):
+        machine.succeed("""
+          set -euo pipefail
+          slot=/dev/disk/by-partlabel/nixrescue-test-bstatus
+          esp=/mnt/nixrescue-test-bstatus-esp/EFI/Linux
+          # The medium as the previous release left it: its image, its UKI, and a record that says B
+          # and C both passed for it.
+          dd if=${oldRelease}/image of="$slot" bs=4M conv=fsync
+          cp ${oldSignedUki} "$esp/nixrescue-test-bstatus.efi"
+          mkdir -p /var/lib/nixrescue/bstatus-single-vm-test
+          head_hash="$(head -c 4194304 "$slot" | sha256sum | cut -d' ' -f1)"
+          printf '%s\\t%s\\tpass\\tpass\\t%s\\n' "$slot" "$(cat ${oldRelease}/image-sha256)" "$head_hash" \
+            > /var/lib/nixrescue/bstatus-single-vm-test/slots
+          # The run that died: the new image reached the slot, the record was never updated.
+          dd if=${newRelease}/image of="$slot" bs=4M conv=fsync
+          sync
+        """)
+        machine.succeed("${lib.getExe bSingleReconciler} ${newRelease}")
+        rows = bstatus_slots("bstatus-single-vm-test")
+        assert len(rows) == 1, rows
+        device, release, b, c, head = rows[0]
+        assert release == new_digest, rows
+        assert b == "pending", "B must not carry over from the older release: %r" % rows
+        assert c == "none", "C must not carry over from the older release: %r" % rows
+        # B is announced for the new release on exactly this slot, so the VM tool will run it.
+        machine.succeed("""
+          set -euo pipefail
+          pending=/var/lib/nixrescue/bstatus-single-vm-test/pending-b
+          grep -Fx "release=$(cat ${newRelease}/image-sha256)" "$pending"
+          grep -Fx "device=/dev/disk/by-partlabel/nixrescue-test-bstatus" "$pending"
+        """)
+        # In-place publication is not gated: the new UKI is installed and the pointer published.
+        machine.succeed("""
+          set -euo pipefail
+          sbverify --cert ${testPki}/db.pem /mnt/nixrescue-test-bstatus-esp/EFI/Linux/nixrescue-test-bstatus.efi
+          objcopy --dump-section .cmdline=/tmp/bstatus-cmdline \
+            /mnt/nixrescue-test-bstatus-esp/EFI/Linux/nixrescue-test-bstatus.efi /tmp/discard-bstatus
+          grep -Fq '/nix/store/22222222222222222222222222222222-rescue-new/init' /tmp/bstatus-cmdline
+          test "$(cat /mnt/nixrescue-test-bstatus-esp/EFI/nixrescue/current)" = nixrescue-test-bstatus
+        """)
+
+    with subtest("in-place: a repeat pass keeps the pending record and the one announcement"):
+        before = machine.succeed("sha256sum /var/lib/nixrescue/bstatus-single-vm-test/slots /var/lib/nixrescue/bstatus-single-vm-test/pending-b")
+        machine.succeed("${lib.getExe bSingleReconciler} ${newRelease}")
+        after = machine.succeed("sha256sum /var/lib/nixrescue/bstatus-single-vm-test/slots /var/lib/nixrescue/bstatus-single-vm-test/pending-b")
+        assert before == after, (before, after)
+
+    with subtest("atomic: a stale B pass on a slot holding the new release does not publish it untested"):
+        machine.succeed("""
+          set -euo pipefail
+          a=/dev/disk/by-partlabel/nixrescue-test-gate-a
+          b=/dev/disk/by-partlabel/nixrescue-test-gate-b
+          c=/dev/disk/by-partlabel/nixrescue-test-gate-c
+          esp=/mnt/nixrescue-test-gate-esp/EFI/Linux
+          dd if=${oldRelease}/image of="$a" bs=4M conv=fsync
+          dd if=${previousRelease}/image of="$b" bs=4M conv=fsync
+          cp ${oldSignedUki} "$esp/nixrescue-test-gate.efi"
+          cp ${previousSignedUki} "$esp/nixrescue-test-gate-prev.efi"
+          mkdir -p /var/lib/nixrescue/bstatus-gate-vm-test
+          # Slot c last held the previous release, which passed B there.
+          dd if=${previousRelease}/image of="$c" bs=4M conv=fsync
+          head_hash="$(head -c 4194304 "$c" | sha256sum | cut -d' ' -f1)"
+          printf '%s\\t%s\\tpass\\tnone\\t%s\\n' "$c" "$(cat ${previousRelease}/image-sha256)" "$head_hash" \
+            > /var/lib/nixrescue/bstatus-gate-vm-test/slots
+          # The run that died: the new image reached slot c, the record was never updated.
+          dd if=${newRelease}/image of="$c" bs=4M conv=fsync
+          sync
+        """)
+        machine.succeed("${lib.getExe bGateReconciler} ${newRelease}")
+        rows = {r[0]: r for r in bstatus_slots("bstatus-gate-vm-test")}
+        row = rows["/dev/disk/by-partlabel/nixrescue-test-gate-c"]
+        assert row[1] == new_digest, rows
+        assert row[2] == "pending", "the previous release's B pass must not cover the new release: %r" % rows
+        assert row[3] == "none", rows
+        machine.succeed("""
+          set -euo pipefail
+          pending=/var/lib/nixrescue/bstatus-gate-vm-test/pending-b
+          grep -Fx "release=$(cat ${newRelease}/image-sha256)" "$pending"
+          grep -Fx "device=/dev/disk/by-partlabel/nixrescue-test-gate-c" "$pending"
+          # Untested: the installed rescue and the pointer stay exactly as they were.
+          cmp ${oldSignedUki} /mnt/nixrescue-test-gate-esp/EFI/Linux/nixrescue-test-gate.efi
+          cmp ${previousSignedUki} /mnt/nixrescue-test-gate-esp/EFI/Linux/nixrescue-test-gate-prev.efi
+          test ! -e /mnt/nixrescue-test-gate-esp/EFI/nixrescue/current
+        """)
   '';
 }
