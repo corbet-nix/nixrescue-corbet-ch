@@ -9,12 +9,12 @@
         "rev": "34a615c8a8221c1388d5a298c766f6c3d9a26639",
         "revCount": 8674,
         "type": "git",
-        "url": "https://git.corbet.ch/corbet-foss/cscroll.git"
+        "url": "https://git.corbet.ch/corbet-libre/cscroll.git"
       },
       "original": {
         "ref": "main",
         "type": "git",
-        "url": "https://git.corbet.ch/corbet-foss/cscroll.git"
+        "url": "https://git.corbet.ch/corbet-libre/cscroll.git"
       }
     },
     "flake-compat": {
