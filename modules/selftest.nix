@@ -30,7 +30,7 @@
 # The result is evidence, not authority: the main system reads it on the next normal boot
 # (lib.mkReconciler's `record` tool) and records pass/fail per slot. This module never decides
 # which slot to boot and never writes a pointer or a boot entry.
-{ config, lib, pkgs, ... }:
+{ config, options, lib, pkgs, ... }:
 
 let
   cfg = config.nixrescue.selftest;
@@ -936,7 +936,10 @@ in
 
     assertions = [
       {
-        assertion = config.systemd.tpm2.enable && config.boot.initrd.systemd.enable
+        # boot.initrd.systemd.enable was removed upstream (the systemd initrd is the only one):
+        # it is read only while the option exists.
+        assertion = config.systemd.tpm2.enable
+          && (!(options.boot.initrd.systemd.enable.visible or true) || config.boot.initrd.systemd.enable)
           && config.boot.initrd.systemd.tpm2.enable;
         message = "nixrescue.selftest.wifi needs systemd TPM2 support in stage 1 and stage 2: the sealed credential's PCR 11 policy is measured by the systemd-pcrphase barriers";
       }

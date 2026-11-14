@@ -30,7 +30,7 @@ let
   # where `lib.asserts.checkAssertWarn` actually throws) without deep-forcing
   # the whole system closure -- same technique nixram's own eval-tests use.
   evalFailsBuild = extraConfig:
-    !(builtins.tryEval (builtins.seq (evalFor extraConfig).system.build.toplevel true)).success;
+    !(builtins.tryEval (builtins.seq (evalFor extraConfig).system.build.toplevel.drvPath true)).success;
 
   check = name: ok: detail: { inherit name ok detail; };
 
