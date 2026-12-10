@@ -2,11 +2,11 @@
 #
 # The arm tool (lib/mkReconciler.nix, passthru.selfTest.arm) against real EFI variables: OVMF
 # provides efivarfs, a GPT ESP on a loop device carries the installed UKI, and the tool's
-# `bootctl set-oneshot` writes LoaderEntryOneShot for real. The rule under test (2026-11-10): a
+# `bootctl set-oneshot` writes LoaderEntryOneShot for real. The rule under test: a
 # self-test boot that consumed its one-shot but left no new result on the ESP is recorded as a
 # FAILED self-test, not as "not tested yet"; a new result, a still-pending one-shot, or an armed
-# record from before the rule is never judged. Re-arming after a failure stays (Julian: test boots
-# are wanted).
+# record from before the rule is never judged. Re-arming after a failure stays (test boots are
+# wanted).
 #
 # A new boot is simulated by rewriting the armed record's boot id; systemd-boot's consumption of
 # the one-shot by deleting the variable, exactly what systemd-boot does when it boots the entry.

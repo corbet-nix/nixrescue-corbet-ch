@@ -6,7 +6,7 @@
 # pass. The command accepts the signed manifest's artifact path as its only optional argument and
 # refuses if it differs from the release compiled into the running system closure.
 #
-# TESTED-SLOT ROTATION (Julian 2026-11-07, "RESCUE SLOTS ARE ALWAYS TESTED"): with `selfTest` set,
+# TESTED-SLOT ROTATION (rescue slots are always tested): with `selfTest` set,
 # an atomic A/B/C medium no longer publishes a release the moment its bytes are written. A new
 # release goes to an inactive slot; the installed (and therefore bootable) UKI plus the ESP pointer
 # keep naming the previously tested release. Only after the QEMU boot test (B) passed for the new
@@ -343,8 +343,8 @@ let
         [ -b "$slot" ] || return 1
         relative="''${init#/nix/store/}"
         # Read the squashfs metadata instead of mounting it: the main in front of a rescue is
-        # not guaranteed to have the squashfs filesystem module loaded/available (the Elitebook
-        # on 2026-11-09 failed `mount -t squashfs` with "unknown filesystem type"), and the
+        # not guaranteed to have the squashfs filesystem module loaded/available (a laptop
+        # failed `mount -t squashfs` with "unknown filesystem type"), and the
         # verifier only needs to list two paths. unsquashfs reads the slot read-only.
         listing="$(unsquashfs -l "$slot" 2>/dev/null)" || return 1
         case "$listing" in
@@ -1118,8 +1118,7 @@ let
       # the receiver writes in that directory every minute (its lock file, the slot state, arm's
       # temporary files), and a PathChanged watch there started this unit for every one of those
       # writes while nothing was pending. The unit then exited at once, the next receiver tick
-      # fired it again, and on 2026-11-07 23:11-23:30 CET srv hit the service start limit and both
-      # units failed. PathExists re-triggers for as long as the path exists, so this tool must
+      # fired it again, until the service start limit was hit and both units failed. PathExists re-triggers for as long as the path exists, so this tool must
       # clear the condition before it can exit on ANY path, including an early one. The atomic
       # rename is the claim: exactly one instance wins it; a loser exits 0 and the reconciler
       # re-announces the write on its next tick.

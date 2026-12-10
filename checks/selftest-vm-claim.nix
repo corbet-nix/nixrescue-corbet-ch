@@ -1,10 +1,9 @@
 # The B tool must CONSUME its trigger before it can exit on any path.
 #
-# The host's path unit watches <state>/pending-b with PathExists= (infra hosts/nixnas.nix and
-# hosts/elitebook/rescue.nix). PathExists re-triggers for as long as the path exists, so a tool
-# that early-exits and leaves the marker in place is restarted forever; on 2026-11-07 23:11-23:30
-# CET exactly that (with a PathChanged watch on the whole state directory) hit srv's service start
-# limit and left both units failed.
+# The host's path unit watches <state>/pending-b with PathExists=. PathExists re-triggers for as
+# long as the path exists, so a tool that early-exits and leaves the marker in place is restarted
+# forever; combined with a PathChanged watch on the whole state directory that exhausts the
+# service start limit and leaves both units failed.
 #
 # This check drives the generated tool against a throwaway state directory and proves:
 #   1. no marker                 -> exit 0, the gate never runs;

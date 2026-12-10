@@ -93,7 +93,7 @@ pkgs.testers.nixosTest {
 
           # The second boot's negative: a consistent seal whose prediction stops one phase short
           # (signature and seal record both say the ready value is the sysinit one), the shape of
-          # the 2026-11-10 hardware failure. The boot measures the real ready value, so the
+          # an earlier real-hardware failure. The boot measures the real ready value, so the
           # self-test must classify it as a PCR policy mismatch, not as a stale seal.
           ${pkgs.systemd}/lib/systemd/systemd-measure sign "''${measure_args[@]}" --bank=sha256 \
             --phase=enter-initrd:leave-initrd:sysinit \
@@ -207,7 +207,7 @@ pkgs.testers.nixosTest {
       virtualisation.tpm.enable = true;
       # Only the TCG-enabled firmware gives systemd-stub a TPM to measure the UKI into PCR 11;
       # nixpkgs' default OVMF is built without it and leaves PCR 11 at zero, which is how the
-      # missing boot-phase measurements went unseen until real hardware (2026-11-10).
+      # missing boot-phase measurements went unseen until real hardware.
       virtualisation.efi.OVMF = pkgs.OVMFFull.fd;
       # A guest reset ENDS the VM: that is how this test proves the self-test rebooted.
       # An i6300esb hardware watchdog: the self-test command line's systemd.watchdog_sec must arm

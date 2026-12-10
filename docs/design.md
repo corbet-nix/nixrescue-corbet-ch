@@ -150,8 +150,8 @@ The signed value is PCR 11 after the boot phases `enter-initrd:leave-initrd:sysi
 UKI's sections as systemd-stub measures them, then one extension per systemd-pcrphase barrier.
 NixOS runs no phase barrier unless asked, so `nixrescue.selftest.wifi.enable` turns them on in
 stage 1 and stage 2 (with `FailureAction=none`: a rescue must boot even when a TPM extension
-fails, and a missed extension only keeps the credential sealed). The first hardware self-test
-(Elitebook, release 9621616c, 2026-11-10) lacked them: PCR 11 stayed at the stub's value,
+fails, and a missed extension only keeps the credential sealed). An earlier version of the
+self-test lacked them on real hardware: PCR 11 stayed at the stub's value,
 systemd-creds found no signature for it (`ENOSTR`, "Device not a stream"; systemd 261.0 reports the
 same failure as `ENXIO`), and the self-test called that "stale". Each failure now carries its
 class, read from systemd-creds' own debug messages rather than the errno text, and the boot's
@@ -165,15 +165,15 @@ whose prediction stops a phase short and asserts the `pcr-policy-mismatch` class
 
 ### The radio and the connection
 
-The second hardware self-test (Elitebook, release 45c46252, 2026-11-10) unsealed the credential
-and still reported `no WiFi interface is present`. The self-test looked the interface up once, at
+An earlier version of the self-test unsealed the credential on real hardware and still reported
+`no WiFi interface is present`. The self-test looked the interface up once, at
 its start, with `nmcli ... | awk ...`, and `awk` was on neither the script's PATH (its
 `runtimeInputs`) nor the unit's default PATH (coreutils, findutils, grep, sed, systemd): the lookup
 was always empty, so the unsealed PSK never became a NetworkManager profile. shellcheck cannot see
 a missing command, and the VM had no radio, so nothing exercised that branch. Two further defects
 sat behind it: the interface was sampled once although a WiFi driver binds its firmware
-asynchronously (on that laptop the netdev appears 2 s after the probe, NetworkManager's device
-3.6 s after that), and the profile was only written if an interface had been seen.
+asynchronously (on a laptop the netdev can appear seconds after the probe, and NetworkManager's
+device seconds after that), and the profile was only written if an interface had been seen.
 
 Now the script uses no `awk`, and a `tools` check resolves every command it calls, so a missing
 one is a named failure. The profile is installed as soon as the credential is unsealed. The radio

@@ -8,7 +8,7 @@
 # result per release to the ESP, and reboots. systemd-boot's LoaderEntryOneShot guarantees the next
 # boot is the normal default again.
 #
-# FAIL-SAFE (2026-11-10). Every way out of a self-test boot leaves a result and a reboot, with no
+# FAIL-SAFE. Every way out of a self-test boot leaves a result and a reboot, with no
 # human:
 #   * The first thing the self-test writes is a FAILED result ("started, not finished"). A hang, a
 #     crash or a power cut after that point therefore leaves a failed result, never "not tested".
@@ -39,7 +39,7 @@ let
   # front of the unit's default PATH (coreutils, findutils, grep, sed, systemd), and shellcheck does
   # not notice a command that is on neither. The `tools` check resolves each one at run time, so a
   # missing command is a failed check with its name in the JSON instead of a silently empty result.
-  # 2026-11-10: `awk` found the WiFi interface but was on neither PATH, so release 45c46252
+  # An earlier version used `awk` to find the WiFi interface while it was on neither PATH, so it
   # reported "no WiFi interface is present" on a laptop whose radio worked. The script uses no awk.
   requiredCommands = [
     "date" "sed" "head" "tail" "tr" "cut" "cat" "dirname" "basename" "readlink" "uname" "stat"
@@ -340,8 +340,8 @@ let
       # sealed phase values so a mismatch is diagnosable from the JSON alone.
       #
       # The radio is NOT looked up once at the start: a driver binds its firmware asynchronously,
-      # so the netdev and NetworkManager's device appear seconds after udev settled (Elitebook
-      # BE201: the netdev 2 s after the probe, NetworkManager's device 3.6 s after that). The
+      # so the netdev and NetworkManager's device appear seconds after udev settled (on a laptop
+      # the netdev can show up seconds after the probe, NetworkManager's device later still). The
       # profile is installed as soon as the credential is unsealed, and the radio gets a bounded
       # wait of its own.
       t0="$(ms_now)"
@@ -492,7 +492,7 @@ let
 
       if [ "$wifi_configured" = no ]; then
         # The reconciler creates the credential directory only on hosts it seals for. A host
-        # without it (srv's wired rescue) has no WiFi work to do, whatever radios it carries. The
+        # without it (a wired-only rescue) has no WiFi work to do, whatever radios it carries. The
         # checks are omitted rather than failed; the network check still runs over the wired NIC.
         # The shared release is therefore safe on every host.
         echo "nixrescue-selftest: wifi checks skipped (the ESP has no $wifi_dir: WiFi is not configured for this host)" >&2
@@ -921,9 +921,9 @@ in
     # enter-initrd:leave-initrd:sysinit:ready, exactly what systemd-measure predicts and what
     # systemd-stub plus the systemd-pcrphase barriers measure on a real machine. NixOS measures no
     # boot phase unless asked, so without these PCR 11 stays at the stub's section value, matches
-    # no signed policy, and systemd-creds fails with ENOSTR ("Device not a stream"; the
-    # Elitebook's C of 9621616c, 2026-11-10). nixrescue-selftest.service already orders itself
-    # after systemd-pcrphase.service, so it decrypts under the `ready` value.
+    # no signed policy, and systemd-creds fails with ENOSTR ("Device not a stream").
+    # nixrescue-selftest.service already orders itself after systemd-pcrphase.service, so it
+    # decrypts under the `ready` value.
     systemd.tpm2.pcrphases.enable = true;
     boot.initrd.systemd.tpm2.pcrphases.enable = true;
 

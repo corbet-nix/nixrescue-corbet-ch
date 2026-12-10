@@ -60,7 +60,7 @@
   selftest-arm-test = import ./selftest-arm-test.nix { inherit pkgs lib mkReconciler; };
 
   # The B tool consumes its trigger (pending-b) before it can exit on any path, so the host's
-  # PathExists= path unit cannot refire on an early exit (2026-11-07 start-limit loop on srv).
+  # PathExists= path unit cannot refire on an early exit (which would loop into the start limit).
   selftest-vm-claim = import ./selftest-vm-claim.nix { inherit pkgs mkReconciler; };
 
   # C, end to end: a real UKI with the self-test option boots, writes its JSON result to the ESP and

@@ -481,8 +481,8 @@ in
       # Probe until a slot whose RAW DIGEST matches appears, not merely until some slot-shaped
       # name exists. On real hardware the medium we booted from is often the slowest device (a USB
       # stick enumerates seconds after an internal NVMe), and the machine may carry other rescue
-      # slots with the same PARTLABEL from an older release (the Elitebook's internal `nixrescue`,
-      # srv's `nixrescue-a/b/c`); a by-partlabel symlink then names only ONE of the duplicates,
+      # slots with the same PARTLABEL from an older release (an internal `nixrescue`, or
+      # `nixrescue-a/b/c`); a by-partlabel symlink then names only ONE of the duplicates,
       # possibly the wrong one. So every partition whose GPT name (read from the kernel's own
       # uevent, no udev involved) is a rescue slot name is a candidate -- and those come FIRST,
       # because they are the kernel's own device-level facts and they exist even while udev's
