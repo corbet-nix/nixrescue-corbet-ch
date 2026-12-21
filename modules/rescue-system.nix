@@ -397,7 +397,7 @@ let
 
       # The bundle's password-hash field is derived from the operator name:
       # `<operator>_password_hash` (see "Rescue system" in the README).
-      hash=$(jq -r '.${operator}_password_hash // empty' "$json")
+      hash=$(jq -r '."${operator}_password_hash" // empty' "$json")
       if [ -n "$hash" ]; then
         printf '${operator}:%s\n' "$hash" | chpasswd -e
         echo "nixrescue: ${operator} can log in with the password." >&2

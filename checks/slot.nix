@@ -117,6 +117,19 @@ let
         && cfg.users.users.operator.openssh.authorizedKeys.keys == [ fixtureKey ])
       "the consumer's keys land on both nixrescue.authorizedKeys and the operator (root stays empty)")
 
+    # The wrapper's forced ssh values must beat a consumer's opposite
+    # setting composed underneath, tpm2Credential included (mkForce).
+    (check "ssh.tpm2Credential is forced from the argument"
+      ((evalFor {
+        nixrescue.ssh.tpm2Credential = true;
+        nixrescue.ssh.enable = false;
+      }).nixrescue.ssh.tpm2Credential == false
+      && (evalFor {
+        nixrescue.ssh.tpm2Credential = true;
+        nixrescue.ssh.enable = false;
+      }).nixrescue.ssh.enable == true)
+      "a consumer tpm2Credential/enable underneath cannot shadow the wrapper's forced values")
+
     (check "gui.package is forced to null for a headless slot image"
       (cfg.nixrescue.gui.package == null
         && pkgNamed cfg "nixrescue-test-session" == null

@@ -40,13 +40,28 @@ let
       sopsAgeKeyFile = "/run/does-not-exist/age.key";
     };
   };
-  checkTools = tools: pkgs.runCommand "nixrescue-selftest-tools" { } ''
-    for package in ${builtins.concatStringsSep " " tools}; do
-      test -n "$(ls "$package/bin")"
-      test -x "$package/bin/$(ls "$package/bin" | head -n1)"
-    done
-    touch "$out"
-  '';
+  # An empty WiFi SSID must be refused at mkReconciler call time, like a
+  # missing one: the assert used to check presence only.
+  emptySsidFails = !(builtins.tryEval (builtins.seq
+    (mk {
+      vmTest = { command = "${pkgs.coreutils}/bin/true"; };
+      wifi = {
+        ssid = "";
+        sopsFile = fakeSops;
+        pcrKeyFile = fakePcrKey;
+        pcrPublicKey = fakePublicKey;
+      };
+    }).drvPath
+    true)).success;
+  checkTools = tools:
+    assert emptySsidFails;
+    pkgs.runCommand "nixrescue-selftest-tools" { } ''
+      for package in ${builtins.concatStringsSep " " tools}; do
+        test -n "$(ls "$package/bin")"
+        test -x "$package/bin/$(ls "$package/bin" | head -n1)"
+      done
+      touch "$out"
+    '';
 in
 checkTools [
   r.passthru.selfTest.record

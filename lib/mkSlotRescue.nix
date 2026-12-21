@@ -113,7 +113,7 @@ in
     authorizedKeys = lib.mkForce allAdminKeys;
     ssh = {
       enable = lib.mkForce sshEnable;
-      tpm2Credential = sshTpm2Credential;
+      tpm2Credential = lib.mkForce sshTpm2Credential;
     };
 
     # A slot image is headless: the text console is the interface.

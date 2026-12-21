@@ -101,7 +101,7 @@ pkgs.writeShellApplication {
       cat >&2 <<'EOF'
     usage: nixrescue-vm-gate --release <sha256> --size <bytes> --label <partlabel> \
       --uki <file> --work <dir> (--device <block device> | --slot-image <file>) \
-      [--vault <file>] [--remote <host>] [--local] [--timeout <seconds>]
+      [--vault <file>] [--remote <host>] [--local] [--no-kernel-check] [--timeout <seconds>]
       --release   release image SHA-256 (64 hexadecimal characters)
       --size      release image size in bytes (positive integer)
       --label     slot PARTLABEL the guest must resolve
@@ -112,6 +112,7 @@ pkgs.writeShellApplication {
       --vault     consumer-made vault image, attached as the vaultlabel partition
       --remote    run the gate on this host over ssh (consumer supplied)
       --local     force local execution (used by the remote leg itself)
+      --no-kernel-check  skip the expected-kernel check (remote leg from slot mode)
       --timeout   boot timeout in seconds (default 900)
     exits: 0 ready line seen, 1 boot/kernel/operational failure, 2 usage
     EOF
@@ -124,7 +125,7 @@ pkgs.writeShellApplication {
     }
 
     release="" size="" label="" uki="" work=""
-    device="" slot_image="" vault="" remote="" local=no timeout_sec=900
+    device="" slot_image="" vault="" remote="" local=no timeout_sec=900 kernel_check=yes
     while [ $# -gt 0 ]; do
       case "$1" in
         --release) [ $# -ge 2 ] || die_usage "missing value for --release"; release="$2"; shift 2 ;;
@@ -138,6 +139,7 @@ pkgs.writeShellApplication {
         --remote) [ $# -ge 2 ] || die_usage "missing value for --remote"; remote="$2"; shift 2 ;;
         --timeout) [ $# -ge 2 ] || die_usage "missing value for --timeout"; timeout_sec="$2"; shift 2 ;;
         --local) local=yes; shift ;;
+        --no-kernel-check) kernel_check=no; shift ;;
         --help|-h) usage; exit 2 ;;
         *) die_usage "unknown argument: $1" ;;
       esac
@@ -180,7 +182,9 @@ pkgs.writeShellApplication {
     fi
     if [ -n "$slot_image" ]; then
       [ -f "$slot_image" ] || die_usage "slot image not found: $slot_image"
-      image_bytes="$(stat -c%s "$slot_image")"
+      # -L: callers pass mkRelease bundle symlinks (image/uki.efi); the
+      # link target's size is the release size, not the symlink's.
+      image_bytes="$(stat -Lc%s "$slot_image")"
       [ "$image_bytes" = "$size" ] || die_usage "slot image is $image_bytes bytes, --size says $size"
     fi
     if [ -n "$vault" ]; then
@@ -202,7 +206,7 @@ pkgs.writeShellApplication {
         cp "$slot_image" "$stage/slot.img" \
           || { log "failed to stage the slot image"; exit 1; }
       fi
-      [ "$(stat -c%s "$stage/slot.img")" = "$size" ] \
+      [ "$(stat -Lc%s "$stage/slot.img")" = "$size" ] \
         || { log "staged slot image has the wrong size"; exit 1; }
       nix copy --to "ssh://$remote" "$gate_root" \
         || { log "failed to copy the gate closure to $remote"; exit 1; }
@@ -225,11 +229,16 @@ pkgs.writeShellApplication {
         vault_args=(--vault "$remote_stage/vault.img")
       fi
       log "running the gate on $remote (slot image, UKI and closure staged there)"
+      # The remote leg always arrives as --slot-image; without this the
+      # originating slot-mode invocation would suddenly owe the image-mode
+      # kernel check. Carry the caller's kernel_check choice across.
+      kernel_args=()
+      [ "$kernel_check" = yes ] || kernel_args=(--no-kernel-check)
       rc=0
       ssh "$remote" "$gate_root/bin/nixrescue-vm-gate" --local \
         --release "$release" --size "$size" --label "$label" \
         --uki "$remote_stage/uki.efi" --slot-image "$remote_stage/slot.img" \
-        "''${vault_args[@]}" \
+        "''${vault_args[@]}" "''${kernel_args[@]}" \
         --work "$remote_stage/work" --timeout "$timeout_sec" || rc=$?
       remote_cleanup
       # An ssh transport failure (255) is an operational failure, not a
@@ -247,21 +256,21 @@ pkgs.writeShellApplication {
     else
       slot_src="$slot_image"
     fi
-    [ "$(stat -c%s "$slot_src")" = "$size" ] \
+    [ "$(stat -Lc%s "$slot_src")" = "$size" ] \
       || { log "slot bytes have the wrong size"; exit 1; }
     if [ -n "$vault" ]; then
       cryptsetup isLuks "$vault" >/dev/null 2>&1 \
         || log "warning: the vault image is not a LUKS container; attaching it as-is"
     fi
 
-    uki_bytes="$(stat -c%s "$uki")"
+    uki_bytes="$(stat -Lc%s "$uki")"
     mib=1048576
     esp_mib=$(( uki_bytes / mib + 16 ))
     [ "$esp_mib" -ge 32 ] || esp_mib=32
     slot_mib=$(( (size + mib - 1) / mib ))
     vault_mib=0
     if [ -n "$vault" ]; then
-      vault_bytes="$(stat -c%s "$vault")"
+      vault_bytes="$(stat -Lc%s "$vault")"
       vault_mib=$(( (vault_bytes + mib - 1) / mib ))
     fi
     total_mib=$(( 2 + esp_mib + slot_mib + vault_mib ))
@@ -281,10 +290,13 @@ pkgs.writeShellApplication {
       sgdisk -n "3:0:+''${vault_mib}MiB" -t 3:8300 -c "3:$vault_label" "$disk" >/dev/null
     fi
     first_sector() {
+      # sgdisk -i prints e.g. "First sector: 2048 (at 1024.0 KiB)"; dd
+      # seek needs only the numeric sector field.
       local line
       line="$(sgdisk -i "$1" "$disk" | grep '^First sector:')"
       line="''${line#*:}"
-      printf '%s' "$line" | tr -d ' '
+      line="''${line%% *}"
+      printf '%s' "$line" | tr -d '[:space:]'
     }
     p1="$(first_sector 1)"
     p2="$(first_sector 2)"
@@ -296,7 +308,9 @@ pkgs.writeShellApplication {
     fi
 
     vars_copy="$work/OVMF_VARS.fd"
-    cp "$ovmf_vars_template" "$vars_copy"
+    # install -m 0644, not cp: the store template is mode 0444 and the
+    # pflash drive must be writable by this (non-root) caller.
+    install -m 0644 "$ovmf_vars_template" "$vars_copy"
 
     log_file="$work/serial.log"
     : > "$log_file"
@@ -308,10 +322,13 @@ pkgs.writeShellApplication {
     fi
 
     ready_match() {
+      # A serial prefix or a trailing CR must not hide the ready line:
+      # match the marker anywhere on the line, not only at column 0.
       local line
-      while IFS= read -r line; do
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="''${line%$'\r'}"
         case "$line" in
-          "$ready_line "*)
+          *"$ready_line "*)
             case "$line" in
               *"release=$release"*"label=$label"*|*"label=$label"*"release=$release"*) return 0 ;;
             esac
@@ -336,7 +353,7 @@ pkgs.writeShellApplication {
       -drive "file=$disk,format=raw,if=virtio" \
       -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
       -drive "if=pflash,format=raw,file=$vars_copy" \
-      -boot order=d \
+      -boot order=c \
       -display none -monitor none -serial "file:$log_file" \
       -no-reboot -nic none &
     qemu_pid=$!
@@ -368,7 +385,7 @@ pkgs.writeShellApplication {
       tail -n 50 "$log_file" >&2 || true
       exit 1
     fi
-    if [ -n "$slot_image" ] && [ -n "$expected_kernel" ]; then
+    if [ -n "$slot_image" ] && [ -n "$expected_kernel" ] && [ "$kernel_check" = yes ]; then
       grep -Fq -- "Linux version $expected_kernel" "$log_file" \
         || { log "kernel mismatch: the guest is not kernel $expected_kernel"; exit 1; }
     fi

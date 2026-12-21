@@ -31,7 +31,7 @@
 , historyKeep ? 3
 , signing ? { enable = false; dbKey = null; dbCert = null; }
 , selfTest ? null
-# The per-host state directory. Only tests override it; hosts keep the default.
+  # The per-host state directory. Only tests override it; hosts keep the default.
 , stateDir ? null
 }:
 
@@ -92,8 +92,8 @@ assert lib.assertMsg
 assert (!signEnabled) || (dbKey != null && dbCert != null);
 assert lib.assertMsg (!selfTestEnabled || (builtins.match "[A-Za-z0-9._-]+\\.efi" stEntryId) != null)
   "nixrescue.mkReconciler: selfTest.entryId must be a plain .efi file name";
-assert lib.assertMsg (!stWifiEnabled || (stWifi ? ssid))
-  "nixrescue.mkReconciler: selfTest.wifi.ssid is required";
+assert lib.assertMsg (!stWifiEnabled || (stWifi ? ssid) && stWifiSsid != "")
+  "nixrescue.mkReconciler: selfTest.wifi.ssid is required and must not be empty";
 assert lib.assertMsg (!stWifiEnabled || (stWifiSopsFile != null && stWifiPcrKeyFile != null && stWifiPcrPublicKey != null))
   "nixrescue.mkReconciler: selfTest.wifi requires sopsFile, pcrKeyFile and pcrPublicKey";
 assert lib.assertMsg (!stWifiEnabled || (builtins.match "[A-Za-z0-9_.-]+" stWifiCredentialName) != null)
@@ -1246,7 +1246,8 @@ let
   # self-test UKI's PCR 11 through a signed PCR policy, so an unchanged UKI keeps working across
   # reboots without touching sops; a changed UKI (or a cleared TPM) is re-sealed here and an
   # unrefreshed one is reported by the self-test as "WiFi credential stale — re-seal pending".
-  wifiTool = if !stWifiEnabled then null else pkgs.writeShellApplication {
+  wifiTool = if !stWifiEnabled then null else
+  pkgs.writeShellApplication {
     name = "nixrescue-wifi-seal-${name}";
     runtimeInputs = [
       pkgs.coreutils

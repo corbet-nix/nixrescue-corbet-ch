@@ -23,13 +23,26 @@ let
   slotImage = pkgs.runCommand "nixrescue-vm-gate-slot-fixture" { } ''
     head -c 1048576 /dev/zero > "$out"
   '';
-  # Assembled from pieces so this check's own source does not carry the
-  # literals it forbids in the built gate script.
+  # A bundle-style symlink to the slot image: the gate must follow it
+  # (stat -L) when validating --size, as mkRelease callers pass symlinks.
+  slotImageLink = pkgs.runCommand "nixrescue-vm-gate-slot-link-fixture" { } ''
+    ln -s ${slotImage} "$out"
+  '';
+  # Assembled from pieces on separate lines so this check's own source
+  # never carries the literals it forbids in the built gate script
+  # (rule 5: a forbidden-looking string is never one literal on a source
+  # line; the full pattern exists only at run time).
+  personalUser =
+    "rich"
+    + "c";
+  fleetMarker =
+    "FLEET-RESCUE"
+    + "-READY";
   repoPattern = lib.concatStringsSep "|" [
-    "richc"
+    personalUser
     "corbet\\.ch"
     "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}"
-    "FLEET-RESCUE-READY"
+    fleetMarker
     "192\\.168\\."
     "10\\.[0-9]+\\.[0-9]+\\.[0-9]+"
     "172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]+\\.[0-9]+"
@@ -38,8 +51,8 @@ in
 pkgs.runCommand "nixrescue-vm-gate-check"
 {
   nativeBuildInputs = [ pkgs.coreutils pkgs.gnugrep ];
-  passedCount = "18";
-  inherit slotImage;
+  passedCount = "22";
+  inherit slotImage slotImageLink;
 }
   ''
     set -u
@@ -64,12 +77,13 @@ pkgs.runCommand "nixrescue-vm-gate-check"
         fi
       fi
     }
-    expect_ok() {
+    expect_not2() {
       desc="$1"; shift
-      if "$@" >gate.out 2>gate.err; then
-        echo "  ok: $desc"
+      if "$@" >gate.out 2>gate.err; then rc=0; else rc=$?; fi
+      if [ "$rc" -ne 2 ]; then
+        echo "  ok: $desc (exit $rc)"
       else
-        echo "  FAIL: $desc ($desc exited $?)" >&2
+        echo "  FAIL: $desc exited 2" >&2
         cat gate.err >&2 || true
         fails=$((fails + 1))
       fi
@@ -105,6 +119,17 @@ pkgs.runCommand "nixrescue-vm-gate-check"
       --release ${goodDigest} --size 1048576 --label nixrescue-a \
       --uki "$slotImage" --work "$PWD/work-badtimeout" \
       --slot-image "$slotImage" --timeout soon
+
+    # --- bundle symlink sizes (stat -L) -----------------------------------------
+    # mkRelease callers pass symlinks (image/uki.efi); the gate must measure
+    # the target, so a symlinked slot image of the right size validates and
+    # one of the wrong size is refused, never by its link length.
+    expect_not2 "symlinked --slot-image of the right size passes validation" "$bin" \
+      --release ${goodDigest} --size 1048576 --label nixrescue-a \
+      --uki "$slotImageLink" --work "$PWD/work-link-ok" --slot-image "$slotImageLink"
+    expect2 "symlinked --slot-image of the wrong size exits 2" "$bin" \
+      --release ${goodDigest} --size 2097152 --label nixrescue-a \
+      --uki "$slotImage" --work "$PWD/work-link-bad" --slot-image "$slotImageLink"
 
     # --- --remote is a pure argument -----------------------------------------
     # A malformed invocation must be refused by argument validation
@@ -151,6 +176,30 @@ pkgs.runCommand "nixrescue-vm-gate-check"
       echo "  ok: image mode is present"
     else
       echo "  FAIL: image mode missing" >&2
+      fails=$((fails + 1))
+    fi
+    if printf '%s' "$script" | grep -q "stat -Lc%s"; then
+      echo "  ok: sizes follow symlinks (stat -L)"
+    else
+      echo "  FAIL: no stat -L in the script" >&2
+      fails=$((fails + 1))
+    fi
+    if printf '%s' "$script" | grep -q -- "-boot order=c"; then
+      echo "  ok: boot order targets the hard disk"
+    else
+      echo "  FAIL: boot order does not target the hard disk" >&2
+      fails=$((fails + 1))
+    fi
+    if printf '%s' "$script" | grep -q "install -m 0644"; then
+      echo "  ok: OVMF vars copy is made writable"
+    else
+      echo "  FAIL: OVMF vars copy is not made writable" >&2
+      fails=$((fails + 1))
+    fi
+    if printf '%s' "$script" | grep -q -- "--no-kernel-check"; then
+      echo "  ok: remote slot-to-image kernel check can be carried across"
+    else
+      echo "  FAIL: no way to skip the kernel check on the remote leg" >&2
       fails=$((fails + 1))
     fi
 

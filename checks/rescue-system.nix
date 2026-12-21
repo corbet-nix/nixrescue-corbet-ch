@@ -86,8 +86,14 @@ let
   pkgNamed = config: name:
     lib.findFirst (p: (p.pname or p.name or "") == name) null config.environment.systemPackages;
 
+  # A hyphenated operator name (allowed by operatorUser's pattern): the
+  # bundle field is then not a valid bare jq identifier, so the unlock
+  # script must quote it (."<operator>_password_hash").
+  cfgHyphen = evalFor { nixrescue.system = baseSystem // { operatorUser = "op-erator"; }; };
+
   openVaultPkg = pkgNamed cfg "nixrescue-open-vault";
   unlockPkg = pkgNamed cfg "nixrescue-unlock";
+  unlockHyphenPkg = pkgNamed cfgHyphen "nixrescue-unlock";
   forgetPkg = pkgNamed cfg "rescue-forget";
 
   results = [
@@ -98,6 +104,12 @@ let
     (check "vaultDevice must look like an absolute /dev path"
       (evalFailsBuild { nixrescue.system = baseSystem // { vaultDevice = "relative-device"; }; })
       "a vaultDevice that doesn't start with /dev/ should fail the module's own assertion")
+
+    (check "hyphenated operatorUser renders a quoted jq password-hash field"
+      (unlockHyphenPkg != null
+        && lib.hasInfix ".\"op-erator_password_hash\""
+        (builtins.readFile "${unlockHyphenPkg}/bin/nixrescue-unlock"))
+      "operatorUser may contain a hyphen; .<operator>_password_hash would not parse in jq")
 
     (check "unlock unit is rendered"
       (cfg.systemd.services ? nixrescue-unlock
@@ -149,7 +161,7 @@ else
   pkgs.runCommand "nixrescue-rescue-system"
   {
     passedCount = toString (builtins.length allResults);
-    inherit openVaultPkg unlockPkg forgetPkg;
+    inherit openVaultPkg unlockPkg unlockHyphenPkg forgetPkg;
   }
     ''
       set -eu
@@ -160,7 +172,9 @@ else
       grep -q "keyctl pipe" "$openVaultPkg/bin/nixrescue-open-vault"
       grep -q "key_timeout=14400" "$openVaultPkg/bin/nixrescue-open-vault"
       # The bundle's password-hash field is derived from the operator name.
-      grep -q ".operator_password_hash" "$unlockPkg/bin/nixrescue-unlock"
+      grep -q '.operator_password_hash' "$unlockPkg/bin/nixrescue-unlock"
+      # Hyphenated operator names need the quoted jq form.
+      grep -qF '."op-erator_password_hash"' "$unlockHyphenPkg/bin/nixrescue-unlock"
       # The unlock delegates the prompt to the open-vault script by absolute path.
       grep -q "/run/current-system/sw/bin/nixrescue-open-vault" "$unlockPkg/bin/nixrescue-unlock"
       grep -q "nixrescue-open-vault" "$forgetPkg/bin/rescue-forget" || true
