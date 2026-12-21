@@ -35,7 +35,7 @@
 #                               GPT medium, including the no-mutation reject
 #                               path and repeat idempotence.
 
-{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, rescueRelease ? null, slotSizeMiB ? 1024 }:
+{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, mkSlotRescue ? null, mkUsbImage ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
 
 {
   eval-tests = import ./eval-tests.nix {
@@ -44,6 +44,20 @@
 
   rescue-system = import ./rescue-system.nix {
     inherit pkgs nixpkgs rescueSystemModule;
+  };
+
+  # The generic slot wrapper (lib/mkSlotRescue.nix): forced keys/sshd, the
+  # headless GUI, the self-test passphrase guard, the ESP-profile import,
+  # Thunderbolt ordering and the boot diagnosis; bundle = null composes.
+  slot = import ./slot.nix {
+    inherit pkgs nixpkgs mkSlotRescue nixrescueModule overlayStoreModule;
+  };
+
+  # The USB image builder (lib/mkUsbImage.nix) on a fake release: GPT
+  # partitions and GUIDs, ESP contents, the debug entry, and the slot
+  # size gate.
+  usb-image = import ./usb-image.nix {
+    inherit pkgs lib mkUsbImage;
   };
 
   rescue-vm-test = import ./rescue-vm-test.nix {

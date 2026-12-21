@@ -46,6 +46,8 @@ hard dependency of the library.
 | `nixosModules.selftest` | `modules/selftest.nix`. |
 | `lib.mkRelease` | `lib/mkRelease.nix`. |
 | `lib.mkReconciler` | `lib/mkReconciler.nix`. |
+| `lib.mkSlotRescue` | `lib/mkSlotRescue.nix` (the generic slot wrapper). |
+| `lib.mkUsbImage` | `lib/mkUsbImage.nix` (the raw USB image builder). |
 | `lib.firmware` | `lib/firmware.nix` (`subtrees`, `mkCuratedFirmware`). |
 | `nixosConfigurations.rescue` | the generic example, x86_64-linux only. |
 | `packages.x86_64-linux.curatedFirmware` | the curated firmware derivation. |
@@ -339,15 +341,108 @@ rescue is left unchanged until the release changes or the failure marker is
 removed. In `atomic-slots` mode with a VM test configured, publication waits
 for that test to pass.
 
+### `lib.mkSlotRescue`
+
+```nix
+mkSlotRescue {
+  adminSshKeys
+  bundle
+  meshPackage
+  curatedFirmware
+  operatorUser
+  extraMeshNodes ? {}
+  extraAdminKeys ? []        # test-only
+  wifiSsid ? null
+  wifiEnable ? true
+  sshEnable ? true
+  sshTpm2Credential ? false
+  stickLabel ? "NIXRESCUE"
+  meshNodes ? {}
+  meshRoutes ? []
+  meshListeners ? []
+  vaultDevice ? null
+  vaultMount ? null
+  vaultTimeoutSec ? null
+  passphraseKeyTimeoutSec ? null
+  consoleKeyMap ? null
+  supportedLocales ? null
+}
+```
+
+The generic slot wrapper: it composes `nixosModules.rescueSystem` and the
+self-test module with the slot-only overrides a rescue booted from an
+authenticated squashfs slot needs, and returns a module matching the
+rescue system's argument shape. Compose it alongside
+`nixosModules.nixrescue` and `nixosModules.overlayStore`, as the generic
+example does with neutral values (empty keys, `bundle = null`, no mesh,
+WiFi self-test off, sshd off) so it stays evaluable; fleet consumers pass
+their own values.
+
+| Behaviour | Detail |
+| --- | --- |
+| Keys and sshd | `nixrescue.authorizedKeys`, `nixrescue.ssh.enable` and `nixrescue.ssh.tpm2Credential` are forced from the arguments (`adminSshKeys ++ extraAdminKeys`); the same keys also land on the operator account. Enabling ssh without a key is rejected at wrapper-call time. |
+| Headless | `nixrescue.gui.package` is forced to `null` -- a slot image is a text console. |
+| Self-test WiFi | `nixrescue.selftest.wifi` is enabled from `wifiSsid`; the SSID is required whenever it is enabled (no default anywhere). |
+| Stick ESP profiles | `nixrescue-esp-profiles` imports NetworkManager profiles from `<ESP>/rescue/nm/*.nmconnection` on the partition labelled `stickLabel` (default `NIXRESCUE`, set by `lib.mkUsbImage`) into `/run/NetworkManager/system-connections`; never an internal ESP. |
+| Self-test guard | `nixrescue-unlock` carries `ConditionKernelCommandLine = "!nixrescue.selftest"`, so a self-test boot never prompts for a passphrase (only when a bundle is composed). |
+| Ordering | `nixrescue-tb-authorize` (Thunderbolt/USB4 authorisation) is ordered `before = [ "nixrescue-resolve-slot.service" ]`, so a stick behind a dock appears before the resolver looks. |
+| Diagnosis | `nixrescue-diag` is wired as `OnFailure` of the slot resolver and writes the diagnosis to every writable FAT partition with the stick label (under `rescue/diag/`) and to the console. It reports devices and labels only, never hostnames or addresses. |
+
+`bundle = null` is accepted and disables the bundle install (no vault
+session), exactly as in `nixosModules.rescueSystem`; `meshPackage = null`
+disables the mesh. Signing and ESP-pointer publication stay with the
+reconciler/consumer.
+
+### `lib.mkUsbImage`
+
+```nix
+mkUsbImage {
+  pkgs
+  release
+  slotLabel ? "nixrescue-a"
+  slotMiB ? 1024
+  espMiB ? 128
+}
+```
+
+Builds a bootable raw USB image of a release: a GPT disk with a FAT ESP
+holding systemd-boot as the removable-media default
+(`EFI/BOOT/BOOTX64.EFI`, ESP type GUID `C12A7328-...`) and the release UKI
+as `EFI/Linux/nixrescue.efi`, plus one slot partition (`slotLabel`) holding
+the release's raw squashfs image. The ESP is labelled `NIXRESCUE` -- the
+generic stick label the slot wrapper and the debug capture look for.
+`release` is a release bundle directory (the `bundle` output of
+`lib.mkRelease`) or the whole `mkRelease` attrset, whose `bundle` is then
+used.
+
+The firmware starts systemd-boot, never the UKI directly (firmware load
+options would otherwise replace the UKI's authenticated command line where
+Secure Boot is off). `loader.conf` sets `timeout 3`, `default
+nixrescue.efi`, `editor yes` (an editable command line is one more way in
+where Secure Boot is off) and `console-mode keep`. A debug entry
+(`loader/entries/nixrescue-debug.conf`) repeats the UKI's own `.cmdline`
+section -- so `init=` and the image digest stay exactly the authenticated
+ones -- plus `nixrescue.debug` and verbose logging.
+
+Size gate: if the release image exceeds `slotMiB`, the build fails instead
+of laying out a partition that cannot hold it. The image is `sfdisk
+--verify`ed before it is produced. The UKI is copied unsigned: boot it
+where Secure Boot is off, or sign it first. Signing and ESP-pointer
+publication stay with the reconciler/consumer.
+
 ## Example and firmware
 
 `examples/rescue` is a generic `nixosConfigurations.rescue` (x86_64-linux),
-not a host configuration. It composes the nixrescue module, the overlay-store
-module, the self-test module, nixfs's repair toolchain, and curated firmware.
+not a host configuration. It composes the nixrescue module, the slot
+wrapper (`lib.mkSlotRescue`, which imports the rescue system and the
+self-test module), the overlay-store module, nixfs's repair toolchain, and
+curated firmware.
 It sets no host identity, leaves `authorizedKeys` empty, keeps sshd off, and
 points `gui.package` at nixscroll's `scroll` package with `foot` as the
-terminal. `hardware.enableRedistributableFirmware` is `false` and
-`hardware.firmware` receives only the curated derivation.
+terminal (the slot wrapper forces `gui.package` to `null`, so the example's
+GUI is installed but unlaunched -- a headless slot consumer relies on
+exactly that forcing). `hardware.enableRedistributableFirmware` is `false`
+and `hardware.firmware` receives only the curated derivation.
 
 `lib.firmware` exposes `subtrees`, the reviewable list of whole vendor
 subtrees (`amdgpu`, `i915`, `xe`, `intel`, `mediatek`, `amd-ucode`), and
@@ -365,6 +460,8 @@ entries below exist only on `x86_64-linux`.
 | --- | --- |
 | `eval-tests` | Evaluation-only tests of `modules/nixrescue.nix`: defaults, assertions, generated packages, sshd gating, GUI pointer, vault helper, and the removed `builtAt` option. |
 | `rescue-system` | Eval/build tests of `modules/rescue-system.nix` on a minimal consumer configuration: unlock units, the keyring passphrase cache, operator keys, the sshd Match block, mesh on/off, and the required-operator failure. |
+| `slot` | Eval/build tests of `lib/mkSlotRescue.nix` (the generic slot wrapper): forced keys/sshd, the headless GUI, the self-test WiFi SSID and passphrase guard, the ESP-profile import, Thunderbolt ordering, the boot diagnosis, `bundle = null`, and the required-SSID failure. |
+| `usb-image` | Builds a USB image from a fake release with `lib/mkUsbImage.nix`: GPT partitions and GUIDs, ESP contents (`BOOTX64.EFI`, the UKI entry, loader entries including the debug entry with the release `init=` and digest), the slot bytes, and the `slotMiB = 1` size-gate refusal. |
 | `rescue-vm-test` | A direct-boot QEMU VM reaches `multi-user.target`, sshd accepts the operator key, the nixfs toolchain runs, the GUI launcher runs, `nixrescue-release-info` fails without a UKI, and a synthetic LUKS + btrfs disk is found, unlocked, mounted, and read back. |
 | `rescue-uefi-boot-vm-test` | OVMF loads a real UKI from a real ESP. The initrd honours a pointer, falls back on a bad pointer, authenticates the signed byte range, uses the RAM copy, mounts a writable overlay, and loads the Nix database. It rejects a valid squashfs carrying the wrong signed digest. |
 | `slot-choice` | The table-driven slot-choice policy in `lib/slot-choice.sh`, the same code embedded in the reconciler. |

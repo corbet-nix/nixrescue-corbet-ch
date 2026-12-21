@@ -13,10 +13,12 @@
 # half):
 #   - `nixrescueModule`         -- this project's own runtime contract (sshd, operator keys, the
 #                                  optional GUI pointer, an optional vault). See ../../modules/nixrescue.nix.
-#   - `rescueSystemModule`      -- the medium-agnostic rescue system (vault unlock, credentials,
-#                                  network, mesh, debug capture), imported here with neutral
+#   - `mkSlotRescue`            -- the generic slot wrapper (flake.nix composes it with neutral
 #                                  settings: an operator named `operator`, no keys, no bundle,
-#                                  no mesh. A real consumer's values file sets its own.
+#                                  no mesh, WiFi self-test off), which itself imports the
+#                                  medium-agnostic rescue system and the self-test module.
+#                                  A real consumer's values file sets its own. See
+#                                  ../../lib/mkSlotRescue.nix.
 #   - `nixfsModule`             -- the repair toolchain, pinned from nixpkgs regardless of distro.
 #   - `nixosModules.overlayStore` -- the squashfs+tmpfs overlay store arrangement a slot boots into.
 #   - curated firmware          -- see ../../lib/firmware.nix; wired in below via `hardware.firmware`.
@@ -29,12 +31,11 @@
   nixrescue = {
     enable = true;
 
-    # The operator supplies their own PUBLIC keys; none are baked into an example that ships to
-    # every clone of this repo. Empty means console-only until a vault (if one is composed at all,
-    # which this example deliberately does not) brings up a real identity -- see
-    # ../../modules/nixrescue.nix's own option doc.
-    authorizedKeys = [ ];
-    ssh.enable = false;
+    # Operator keys, sshd enablement and the headless GUI are forced by the
+    # slot wrapper composed in flake.nix (empty keys, sshd off, GUI null in
+    # this neutral example), so nothing here restates them: a real consumer
+    # passes its own values to the wrapper instead. See
+    # ../../lib/mkSlotRescue.nix.
 
     # THE COMPOSITOR: nixscroll's `scroll` (github:corbet-nix/nixscroll-corbet-ch), through
     # this project's own module-level pointer -- no second option added, per this module's own
@@ -51,9 +52,12 @@
     # with no free-form role and no escape hatch for a compositor with no nixpkgs package (which
     # is exactly scroll's situation). Routing through it today would pull niri itself into this
     # closure just to reach the `terminal` role, undoing the entire point of picking nixscroll for
-    # its size. The moment nixdesktop publishes a compositor-neutral policy (a free-form
-    # `compositor` role plus an `extraCompositors`-style escape hatch for its NixOS backend), this
-    # becomes:
+    # its size. The slot wrapper above forces `nixrescue.gui.package` to `null` (a slot image
+    # is a text console), so this example's GUI stays installed but unlaunched: the package is
+    # present for the console session below, and the wrapper's forcing is what a headless slot
+    # consumer relies on. The moment nixdesktop publishes a compositor-neutral policy (a
+    # free-form `compositor` role plus an `extraCompositors`-style escape hatch for its NixOS
+    # backend), this becomes:
     #
     #   nixdesktop.desktop = {
     #     enable = true;
@@ -77,15 +81,11 @@
     # LAN-only rescue with no cross-host identity to unlock is a legitimate, safe choice on its own.
   };
 
-  # The rescue system itself, with neutral values: the generic example carries no operator
-  # keys, no bundle and no mesh -- a real consumer's values file supplies its own. Importing
-  # it here proves a headless example still evaluates with the full system composed.
-  nixrescue.system = {
-    operatorUser = "operator";
-    adminSshKeys = [ ];
-    # bundle left null: no vault session is composed in the example.
-    meshPackage = null;
-  };
+  # The rescue system itself comes from the slot wrapper composed in
+  # flake.nix, with neutral values: the generic example carries no operator
+  # keys, no bundle and no mesh -- a real consumer's values file supplies
+  # its own through the same wrapper. Composing it here proves a headless
+  # example still evaluates with the full system composed.
 
   # THE SECOND (AND LAST) ROLE THIS EXAMPLE FILLS: a terminal, so scroll's own default config has
   # something to spawn once it's up. `foot` -- CPU-rendered (pixman/cairo, no DRM fd of its own),

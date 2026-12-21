@@ -101,6 +101,15 @@
       # host-actuation boundaries explicit and backend-neutral.
       lib.mkRelease = import ./lib/mkRelease.nix;
       lib.mkReconciler = import ./lib/mkReconciler.nix;
+      # The generic slot wrapper: composes nixosModules.rescueSystem with the
+      # slot-only overrides (headless GUI, stick-ESP profile import, the
+      # self-test passphrase guard, Thunderbolt ordering, the boot
+      # diagnosis) from consumer arguments. See lib/mkSlotRescue.nix.
+      lib.mkSlotRescue = import ./lib/mkSlotRescue.nix;
+      # A bootable raw USB image of a release: GPT ESP (systemd-boot,
+      # removable default) plus one slot partition, with a fail-closed slot
+      # size gate. See lib/mkUsbImage.nix.
+      lib.mkUsbImage = import ./lib/mkUsbImage.nix;
 
       # The firmware curation mechanism, exposed so a consumer can inspect or reuse the subtree
       # list without re-reading the file -- same reason nixfs exposes its own catalogue this way
@@ -110,6 +119,10 @@
       # THE FIRST REAL, GENERIC nixosConfigurations.rescue -- an example, not a host. See
       # examples/rescue/configuration.nix for why nothing here is per-machine, and
       # docs/design.md for the design this composition implements pieces of.
+      # It composes the generic slot wrapper (lib.mkSlotRescue) with neutral
+      # arguments -- empty keys, no bundle, no mesh, WiFi self-test off -- so
+      # the example stays generic and evaluable; fleet consumers compose
+      # their own values through the same wrapper.
       nixosConfigurations.rescue = lib.nixosSystem {
         system = rescueSystem;
         specialArgs = {
@@ -118,9 +131,18 @@
         };
         modules = [
           self.nixosModules.nixrescue
-          self.nixosModules.rescueSystem
           self.nixosModules.overlayStore
-          self.nixosModules.selftest
+          (self.lib.mkSlotRescue {
+            adminSshKeys = [ ];
+            bundle = null;
+            meshPackage = null;
+            inherit curatedFirmware;
+            operatorUser = "operator";
+            # The example carries no keys, so sshd stays off (the module
+            # asserts ssh.enable needs a key); a consumer with keys opts in.
+            sshEnable = false;
+            wifiEnable = false;
+          })
           nixfs.nixosModules.default
           ./examples/rescue/configuration.nix
         ];
@@ -136,6 +158,8 @@
           inherit lib nixpkgs system;
           nixrescueModule = self.nixosModules.nixrescue;
           rescueSystemModule = self.nixosModules.rescueSystem;
+          mkSlotRescue = self.lib.mkSlotRescue;
+          mkUsbImage = self.lib.mkUsbImage;
           nixfsModule = nixfs.nixosModules.default;
           mkUki = nixboot.lib.mkUki;
           overlayStoreModule = self.nixosModules.overlayStore;
