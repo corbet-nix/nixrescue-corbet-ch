@@ -11,7 +11,7 @@ let
   '';
   fakeSops = pkgs.writeText "nixrescue-fake-sops.yaml" ''
     wifi:
-      - ssid: CORBET
+      - ssid: nixrescue-test
         psk: test-only
     wifi_pcr_private_key: test-only
   '';
@@ -33,6 +33,7 @@ let
   rw = mk {
     vmTest = { command = "${pkgs.coreutils}/bin/true"; };
     wifi = {
+      ssid = "nixrescue-test";
       sopsFile = fakeSops;
       pcrKeyFile = fakePcrKey;
       pcrPublicKey = fakePublicKey;

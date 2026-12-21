@@ -58,7 +58,7 @@ let
   stWifiPcrKeyFile = if stWifiEnabled then (stWifi.pcrKeyFile or null) else null;
   stWifiPcrPublicKey = if stWifiEnabled then (stWifi.pcrPublicKey or null) else null;
   stWifiSopsAgeKeyFile = if stWifiEnabled then (stWifi.sopsAgeKeyFile or "") else "";
-  stWifiSsid = if stWifiEnabled then (stWifi.ssid or "CORBET") else "CORBET";
+  stWifiSsid = if stWifiEnabled then (stWifi.ssid or "") else "";
   stWifiCredentialName = if stWifiEnabled then (stWifi.credentialName or "nixrescue-wifi") else "nixrescue-wifi";
   stWifiCredentialDir = if stWifiEnabled then (stWifi.credentialDir or "/EFI/nixrescue/wifi") else "/EFI/nixrescue/wifi";
   # Only an atomic medium has an INACTIVE slot a boot test can gate publication on. An in-place
@@ -92,6 +92,8 @@ assert lib.assertMsg
 assert (!signEnabled) || (dbKey != null && dbCert != null);
 assert lib.assertMsg (!selfTestEnabled || (builtins.match "[A-Za-z0-9._-]+\\.efi" stEntryId) != null)
   "nixrescue.mkReconciler: selfTest.entryId must be a plain .efi file name";
+assert lib.assertMsg (!stWifiEnabled || (stWifi ? ssid))
+  "nixrescue.mkReconciler: selfTest.wifi.ssid is required";
 assert lib.assertMsg (!stWifiEnabled || (stWifiSopsFile != null && stWifiPcrKeyFile != null && stWifiPcrPublicKey != null))
   "nixrescue.mkReconciler: selfTest.wifi requires sopsFile, pcrKeyFile and pcrPublicKey";
 assert lib.assertMsg (!stWifiEnabled || (builtins.match "[A-Za-z0-9_.-]+" stWifiCredentialName) != null)

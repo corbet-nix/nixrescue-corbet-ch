@@ -318,7 +318,7 @@ let
 
       ${lib.optionalString cfg.wifi.enable ''
       # ── WiFi: the sealed credential, the radio, the connection ─────────────────────────────
-      # The reconciler seals the CORBET PSK from sops against this self-test UKI's TPM PCR 11 and
+      # The reconciler seals the configured SSID's PSK from sops against this self-test UKI's TPM PCR 11 and
       # writes the credential, the PCR policy public key and the signed PCR policy to the ESP. No
       # plaintext exists on any disk: the unsealed PSK lives in this tmpfs state directory only,
       # is handed to NetworkManager through a 0600 keyfile in /run, and is shredded below.
@@ -788,8 +788,12 @@ in
 
       ssid = lib.mkOption {
         type = lib.types.str;
-        default = "CORBET";
-        description = "The one WiFi network the self-test joins.";
+        description = ''
+          The one WiFi network the self-test joins. Required when `wifi.enable` is true; there is
+          no default, so a consumer who enables the WiFi self-test without naming a network fails
+          at evaluation time instead of silently joining a built-in name. Set it in the consumer's
+          own values, never in this repo.
+        '';
       };
 
       credentialName = lib.mkOption {
@@ -904,6 +908,10 @@ in
     };
 
     assertions = [
+      {
+        assertion = !cfg.wifi.enable || cfg.wifi.ssid != "";
+        message = "nixrescue.selftest.wifi.ssid is required when wifi.enable = true; set it explicitly in the consumer's values (there is no default)";
+      }
       {
         assertion = !cfg.wifi.enable
           || (lib.hasPrefix "/" cfg.wifi.credentialDir && !(lib.hasInfix ".." cfg.wifi.credentialDir));

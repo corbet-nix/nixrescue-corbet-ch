@@ -10,7 +10,7 @@
 #
 # THE WiFi PATH IS REAL. The VM has no wired NIC at all. Two mac80211_hwsim radios appear only
 # seconds AFTER the self-test started (the shape of a real driver binding its firmware
-# asynchronously); one is an access point (hostapd, SSID CORBET, the PSK the test sealed into the
+# asynchronously); one is an access point (hostapd, SSID nixrescue-test, the PSK the test sealed into the
 # TPM) with DHCP, the other is the station NetworkManager manages. The network check can therefore
 # pass only if the self-test unsealed the credential, waited for the late radio, and connected.
 # (Release 45c46252 could not: it looked the interface up once, through an `awk` that was on no
@@ -172,7 +172,7 @@ pkgs.testers.nixosTest {
         selftest = {
           wifi = {
             enable = true;
-            ssid = "CORBET";
+            ssid = "nixrescue-test";
             credentialName = "nixrescue-wifi";
             credentialDir = "/EFI/nixrescue/wifi";
             interfaceWaitSec = 90;
@@ -249,7 +249,7 @@ pkgs.testers.nixosTest {
           chmod 0600 "$mountpoint/EFI/nixrescue/wifi/nixrescue-wifi.cred"
           # The test access point uses the same passphrase (test-only; /run, 0600).
           install -m 0600 /dev/null /run/test-hostapd.conf
-          printf 'driver=nl80211\nssid=CORBET\nhw_mode=g\nchannel=6\nwpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' \
+          printf 'driver=nl80211\nssid=nixrescue-test\nhw_mode=g\nchannel=6\nwpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' \
             "$(cat /run/test-wifi.psk)" > /run/test-hostapd.conf
           # Diagnostics for the console log: the same decrypt the self-test runs, at debug level.
           SYSTEMD_LOG_LEVEL=debug "$creds" decrypt --tpm2-device=auto \

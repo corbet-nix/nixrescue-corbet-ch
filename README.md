@@ -192,7 +192,7 @@ Importing this module is the opt-in; it has no `enable` option. It declares
 | `nixrescue.selftest.rebootCommand` | string | `"systemctl reboot -ff --no-block"` | Command used to leave the self-test boot. |
 | `nixrescue.selftest.rebootBackstopSec` | positive integer | `30` | If the machine is still up this long after the reboot request, a detached process forces SysRq `b`. |
 | `nixrescue.selftest.wifi.enable` | boolean | `false` | Bring WiFi up in the self-test from a credential sealed to the self-test UKI's TPM PCR 11. |
-| `nixrescue.selftest.wifi.ssid` | string | a fixed built-in site name; set it explicitly | The one WiFi network the self-test joins. |
+| `nixrescue.selftest.wifi.ssid` | string | none (required when `wifi.enable = true`) | The one WiFi network the self-test joins. Set it in the consumer's values (`configs/rescue.nix`), never in this repo; enabling WiFi without it fails at evaluation time rather than joining a built-in name. |
 | `nixrescue.selftest.wifi.credentialName` | string matching `[A-Za-z0-9_.-]+` | `"nixrescue-wifi"` | Base name of the sealed credential and NetworkManager profile. |
 | `nixrescue.selftest.wifi.credentialDir` | string | `"/EFI/nixrescue/wifi"` | Directory on the ESP carrying the sealed credential and its PCR policy. |
 | `nixrescue.selftest.wifi.interfaceWaitSec` | positive integer | `30` | Seconds to wait for a usable NetworkManager WiFi device. |
@@ -288,8 +288,8 @@ With `selfTest` set, `passthru.selfTest` exposes the generated tools:
 `selfTest` sub-arguments: `entryId` (default `"nixrescue-selftest.efi"`),
 `resultsDir` (default `"/EFI/nixrescue/selftest"`), `timeoutSec` (default
 `180`), `vmTest` (default `null`, with `command`, `path ? []`, `timeoutSec ?
-900`), and `wifi` (default `null`, requiring `sopsFile`, `pcrKeyFile`, and
-`pcrPublicKey`, with optional `sopsAgeKeyFile`, `ssid`, `credentialName`, and
+900`), and `wifi` (default `null`, requiring `sopsFile`, `pcrKeyFile`,
+`pcrPublicKey`, and `ssid`, with optional `sopsAgeKeyFile`, `credentialName`, and
 `credentialDir`).
 
 A failed VM boot test is recorded and not retried automatically; the working
