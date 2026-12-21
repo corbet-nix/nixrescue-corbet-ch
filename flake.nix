@@ -88,6 +88,10 @@
       # configuration. See
       # modules/nixrescue.nix for the full SCOPE.
       nixosModules.nixrescue = ./modules/nixrescue.nix;
+      # The medium-agnostic rescue system (vault unlock, credentials, network, mesh,
+      # debug capture) shared by the slot release, the ISO and netboot. Slot machinery
+      # (nixrescue.* options, resolver, TPM host-key gate) stays in the modules above.
+      nixosModules.rescueSystem = ./modules/rescue-system.nix;
       nixosModules.overlayStore = ./modules/overlay-store.nix;
       # C: the automatic real-hardware self-test (kernel option nixrescue.selftest).
       nixosModules.selftest = ./modules/selftest.nix;
@@ -114,6 +118,7 @@
         };
         modules = [
           self.nixosModules.nixrescue
+          self.nixosModules.rescueSystem
           self.nixosModules.overlayStore
           self.nixosModules.selftest
           nixfs.nixosModules.default
@@ -130,6 +135,7 @@
           pkgs = pkgsFor system;
           inherit lib nixpkgs system;
           nixrescueModule = self.nixosModules.nixrescue;
+          rescueSystemModule = self.nixosModules.rescueSystem;
           nixfsModule = nixfs.nixosModules.default;
           mkUki = nixboot.lib.mkUki;
           overlayStoreModule = self.nixosModules.overlayStore;

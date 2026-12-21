@@ -13,6 +13,10 @@
 # half):
 #   - `nixrescueModule`         -- this project's own runtime contract (sshd, operator keys, the
 #                                  optional GUI pointer, an optional vault). See ../../modules/nixrescue.nix.
+#   - `rescueSystemModule`      -- the medium-agnostic rescue system (vault unlock, credentials,
+#                                  network, mesh, debug capture), imported here with neutral
+#                                  settings: an operator named `operator`, no keys, no bundle,
+#                                  no mesh. A real consumer's values file sets its own.
 #   - `nixfsModule`             -- the repair toolchain, pinned from nixpkgs regardless of distro.
 #   - `nixosModules.overlayStore` -- the squashfs+tmpfs overlay store arrangement a slot boots into.
 #   - curated firmware          -- see ../../lib/firmware.nix; wired in below via `hardware.firmware`.
@@ -71,6 +75,16 @@
     # No vault composed in this generic example -- packing one is nixvault's whole job, kept
     # deliberately apart (see ../../modules/nixrescue.nix's own SCOPE comment). A permanently
     # LAN-only rescue with no cross-host identity to unlock is a legitimate, safe choice on its own.
+  };
+
+  # The rescue system itself, with neutral values: the generic example carries no operator
+  # keys, no bundle and no mesh -- a real consumer's values file supplies its own. Importing
+  # it here proves a headless example still evaluates with the full system composed.
+  nixrescue.system = {
+    operatorUser = "operator";
+    adminSshKeys = [ ];
+    # bundle left null: no vault session is composed in the example.
+    meshPackage = null;
   };
 
   # THE SECOND (AND LAST) ROLE THIS EXAMPLE FILLS: a terminal, so scroll's own default config has

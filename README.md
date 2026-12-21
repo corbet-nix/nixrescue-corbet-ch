@@ -41,6 +41,7 @@ hard dependency of the library.
 | --- | --- |
 | `nixosModules.default` | alias of `nixosModules.nixrescue`. |
 | `nixosModules.nixrescue` | `modules/nixrescue.nix`. |
+| `nixosModules.rescueSystem` | `modules/rescue-system.nix` (the medium-agnostic rescue system). |
 | `nixosModules.overlayStore` | `modules/overlay-store.nix`. |
 | `nixosModules.selftest` | `modules/selftest.nix`. |
 | `lib.mkRelease` | `lib/mkRelease.nix`. |
@@ -159,6 +160,47 @@ set, and installs a `nixrescue-ready-marker` service that prints the
 authenticated release and resolved slot. The `nixrescue-release-info` command
 reads `nixrescue.imageSha256`, `nixrescue.imageSize`, and `init` from
 `/proc/cmdline` and fails if they are missing or malformed.
+
+### `nixrescue.system.*` — `modules/rescue-system.nix`
+
+The rescue system: vault unlock with a kernel-keyring passphrase cache, the sops bundle
+handling, the operator account, the sshd Match block, NetworkManager, the mesh node hook,
+the ZFS/cryptsetup tools and the debug capture. It is medium-agnostic -- the slot release,
+the ISO and netboot all import it -- while slot machinery (`nixrescue.*` options, the
+resolver, the TPM host-key gate) stays in `modules/nixrescue.nix`,
+`modules/overlay-store.nix` and `modules/selftest.nix`.
+
+| Option | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `nixrescue.system.operatorUser` | string | none (required) | The rescue operator's user name (wheel account); the bundle field is derived from it as `<operator>_password_hash`. |
+| `nixrescue.system.adminSshKeys` | list of string | `[]` | Operator public SSH keys, installed for the operator (never root). |
+| `nixrescue.system.bundle` | null or path | `null` | The sops-encrypted credential bundle; `null` composes no vault session. |
+| `nixrescue.system.vaultDevice` | string | `"/dev/disk/by-partlabel/nixvault"` | Block device opened read-only as the vault. |
+| `nixrescue.system.vaultMount` | string | `"/run/nixrescue/vault"` | Where the vault is mounted read-only. |
+| `nixrescue.system.vaultTimeoutSec` | positive integer | `600` | Seconds the vault passphrase prompt waits. |
+| `nixrescue.system.passphraseKeyTimeoutSec` | positive integer | `14400` | Seconds the typed passphrase stays in the kernel keyring (4 h). |
+| `nixrescue.system.meshPackage` | null or package | `null` | Mesh daemon package; `null` disables the mesh unit entirely. |
+| `nixrescue.system.meshNodes` | attrset of node | `{}` | Mesh node registry baked into the image, keyed by declared public key (public data only). |
+| `nixrescue.system.extraMeshNodes` | attrset of node | `{}` | Additional nodes merged over `meshNodes`. |
+| `nixrescue.system.meshRoutes` | list of string | `[]` | Regexes naming the tunnel routes the rescue keeps; empty keeps none (LAN-only). |
+| `nixrescue.system.meshListeners` | list of string | `[]` | Regexes naming the declared mesh listeners the rescue binds; empty binds none. |
+| `nixrescue.system.curatedFirmware` | null or package | `null` | Curated firmware wired to `hardware.firmware` when set. |
+| `nixrescue.system.consoleKeyMap` | string | `"us"` | Console keymap; a consumer sets its operators' layout. |
+| `nixrescue.system.supportedLocales` | list of string | `[ "en_US.UTF-8/UTF-8" ]` | Locales generated for this rescue. |
+
+Bundle contract: the decrypted JSON carries `<operator>_password_hash` -- the field name is
+derived from `nixrescue.system.operatorUser`, so a consumer renaming its operator renames
+the bundle field to match -- and `wifi`, a list of `{ ssid, psk }` profiles installed in
+bundle order (the first SSID gets the highest autoconnect priority). The vault also supplies
+the sops age keys (`sopsAgeKeys/`), the mesh identity
+(`overlayIdentity/yggdrasil-ng/identity.toml`) and optionally the machine's SSH host key.
+
+The operator name, the keys, the bundle path, the vault device/mount, the mesh package and
+node registry, the kept mesh routes/listeners, the curated firmware, the console keymap and
+the locales are all consumer values (a consumer's `configs/rescue.nix`); this module ships
+none of them. The units it renders are `nixrescue-unlock`, the `nixrescue-open-vault` and
+`rescue-unlock-disks`/`rescue-forget` commands, `nixrescue-mesh` and `yggdrasil-ng` (when a
+mesh package is set), and the `nixrescue.debug` capture units.
 
 ### `nixrescue.store.*` — `modules/overlay-store.nix`
 
@@ -322,6 +364,7 @@ entries below exist only on `x86_64-linux`.
 | Check | What it verifies |
 | --- | --- |
 | `eval-tests` | Evaluation-only tests of `modules/nixrescue.nix`: defaults, assertions, generated packages, sshd gating, GUI pointer, vault helper, and the removed `builtAt` option. |
+| `rescue-system` | Eval/build tests of `modules/rescue-system.nix` on a minimal consumer configuration: unlock units, the keyring passphrase cache, operator keys, the sshd Match block, mesh on/off, and the required-operator failure. |
 | `rescue-vm-test` | A direct-boot QEMU VM reaches `multi-user.target`, sshd accepts the operator key, the nixfs toolchain runs, the GUI launcher runs, `nixrescue-release-info` fails without a UKI, and a synthetic LUKS + btrfs disk is found, unlocked, mounted, and read back. |
 | `rescue-uefi-boot-vm-test` | OVMF loads a real UKI from a real ESP. The initrd honours a pointer, falls back on a bad pointer, authenticates the signed byte range, uses the RAM copy, mounts a writable overlay, and loads the Nix database. It rejects a valid squashfs carrying the wrong signed digest. |
 | `slot-choice` | The table-driven slot-choice policy in `lib/slot-choice.sh`, the same code embedded in the reconciler. |

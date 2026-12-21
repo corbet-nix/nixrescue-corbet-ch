@@ -35,11 +35,15 @@
 #                               GPT medium, including the no-mutation reject
 #                               path and repeat idempotence.
 
-{ pkgs, lib, nixpkgs, system, nixrescueModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, rescueRelease ? null, slotSizeMiB ? 1024 }:
+{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, rescueRelease ? null, slotSizeMiB ? 1024 }:
 
 {
   eval-tests = import ./eval-tests.nix {
     inherit pkgs nixpkgs nixrescueModule;
+  };
+
+  rescue-system = import ./rescue-system.nix {
+    inherit pkgs nixpkgs rescueSystemModule;
   };
 
   rescue-vm-test = import ./rescue-vm-test.nix {
