@@ -110,6 +110,19 @@
       # removable default) plus one slot partition, with a fail-closed slot
       # size gate. See lib/mkUsbImage.nix.
       lib.mkUsbImage = import ./lib/mkUsbImage.nix;
+      # The rescue kernel/ZFS pairing guards: a module setting
+      # boot.kernelPackages/boot.zfs.package from the consumer's arguments
+      # (kernel set, ZFS package, minimum kernel version -- all required,
+      # no fleet values baked in). See lib/mkRescueKernel.nix.
+      lib.mkRescueKernel = import ./lib/mkRescueKernel.nix;
+      # A hybrid live ISO of the rescue system, and a netboot UKI of it.
+      # Both return nixosSystem results and take nixpkgs, the toolchain
+      # flake, the rescue-system module and the kernel module as
+      # arguments; the netboot builder additionally requires nixboot's
+      # mkUki and closure module as arguments (no hard input added for
+      # consumers -- see lib/mkRescueIso.nix / lib/mkRescueNetboot.nix).
+      lib.mkRescueIso = import ./lib/mkRescueIso.nix;
+      lib.mkRescueNetboot = import ./lib/mkRescueNetboot.nix;
 
       # The firmware curation mechanism, exposed so a consumer can inspect or reuse the subtree
       # list without re-reading the file -- same reason nixfs exposes its own catalogue this way
@@ -160,6 +173,10 @@
           rescueSystemModule = self.nixosModules.rescueSystem;
           mkSlotRescue = self.lib.mkSlotRescue;
           mkUsbImage = self.lib.mkUsbImage;
+          mkRescueKernel = self.lib.mkRescueKernel;
+          mkRescueIso = self.lib.mkRescueIso;
+          mkRescueNetboot = self.lib.mkRescueNetboot;
+          nixfsFlake = nixfs;
           nixfsModule = nixfs.nixosModules.default;
           mkUki = nixboot.lib.mkUki;
           overlayStoreModule = self.nixosModules.overlayStore;

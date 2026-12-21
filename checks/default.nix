@@ -35,7 +35,7 @@
 #                               GPT medium, including the no-mutation reject
 #                               path and repeat idempotence.
 
-{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, mkSlotRescue ? null, mkUsbImage ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
+{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, mkSlotRescue ? null, mkUsbImage ? null, mkRescueKernel ? null, mkRescueIso ? null, mkRescueNetboot ? null, nixfsFlake ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
 
 {
   eval-tests = import ./eval-tests.nix {
@@ -51,6 +51,14 @@
   # Thunderbolt ordering and the boot diagnosis; bundle = null composes.
   slot = import ./slot.nix {
     inherit pkgs nixpkgs mkSlotRescue nixrescueModule overlayStoreModule;
+  };
+
+  # The kernel/ZFS guards and the ISO/netboot builders
+  # (lib/mkRescueKernel.nix, lib/mkRescueIso.nix,
+  # lib/mkRescueNetboot.nix) over fake kernel/ZFS fixtures and a stub
+  # mkUki/closure module.
+  rescue-media = import ./rescue-media.nix {
+    inherit pkgs nixpkgs system nixfsFlake rescueSystemModule mkRescueKernel mkRescueIso mkRescueNetboot;
   };
 
   # The USB image builder (lib/mkUsbImage.nix) on a fake release: GPT

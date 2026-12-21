@@ -25,7 +25,7 @@ one concern of a NixOS fleet. Its flake inputs are:
 | --- | --- |
 | `nixpkgs` | packages and the NixOS module system. |
 | `nixfs` | repair toolchain, imported by `checks/` and `examples/rescue`. |
-| `nixboot` | `mkUki` for the checked example release and the UEFI/self-test checks. |
+| `nixboot` | `mkUki` for the checked example release, the UEFI/self-test checks, and (by argument) the netboot builder. |
 | `nixscroll` | `scroll` compositor for `examples/rescue`; pins `nixhost` and `cscroll` as its own inputs. |
 
 No sibling `nix*` repository currently lists `nixrescue` as a flake input.
@@ -48,6 +48,9 @@ hard dependency of the library.
 | `lib.mkReconciler` | `lib/mkReconciler.nix`. |
 | `lib.mkSlotRescue` | `lib/mkSlotRescue.nix` (the generic slot wrapper). |
 | `lib.mkUsbImage` | `lib/mkUsbImage.nix` (the raw USB image builder). |
+| `lib.mkRescueKernel` | `lib/mkRescueKernel.nix` (the kernel/ZFS pairing guards). |
+| `lib.mkRescueIso` | `lib/mkRescueIso.nix` (the hybrid live ISO builder). |
+| `lib.mkRescueNetboot` | `lib/mkRescueNetboot.nix` (the netboot UKI builder). |
 | `lib.firmware` | `lib/firmware.nix` (`subtrees`, `mkCuratedFirmware`). |
 | `nixosConfigurations.rescue` | the generic example, x86_64-linux only. |
 | `packages.x86_64-linux.curatedFirmware` | the curated firmware derivation. |
@@ -430,6 +433,92 @@ of laying out a partition that cannot hold it. The image is `sfdisk
 where Secure Boot is off, or sign it first. Signing and ESP-pointer
 publication stay with the reconciler/consumer.
 
+### `lib.mkRescueKernel`
+
+```nix
+mkRescueKernel {
+  rescueKernelPackages
+  rescueZfsPackage
+  minKernelVersion
+}
+```
+
+A module setting `boot.kernelPackages` and `boot.zfs.package` from the
+consumer's arguments, with four eval assertions: the kernel is at least
+`minKernelVersion`; the ZFS userland version matches the kernel-module
+package the kernel set selects for it (`kernelModuleAttribute`, and a set
+providing no such package fails with the attribute named); nothing
+downstream substitutes another ZFS package; and nothing substitutes
+another kernel set. `minKernelVersion` has no default -- the supported
+kernel floor is a consumer policy. The kernel line itself (which distro
+kernel set, which ZFS package built for it) is likewise a consumer value,
+supplied by the consumer's own values file (for example a `configs/rescue.nix`
+in the consuming flake), never baked into this repo. Assertion messages
+name the versions involved and no host or fleet facts.
+
+### `lib.mkRescueIso`
+
+```nix
+mkRescueIso {
+  nixpkgs
+  system
+  nixfs
+  nixfsLib
+  rescueSystemModule
+  rescueKernel
+  volumeID ? "RESCUE"
+  baseName ? "rescue"
+}
+```
+
+Returns a `nixosSystem` result for a hybrid live ISO of the rescue system:
+nixpkgs' `iso-image.nix` over `installation-cd-minimal`, the rescue-system
+module, nixfs's repair toolchain, and the kernel module (typically
+`lib.mkRescueKernel { ... }`). The image is EFI- and USB-bootable
+(`makeEfiBootable`/`makeUsbBootable`), its store is squashed with
+`zstd -Xcompression-level 19`, `copytoram` is in the kernel params (the
+default boot entry copies the store to RAM), and `boot.loader.timeout`
+is forced to 5. The ISO derivation is `config.system.build.isoImage` of
+the result. `volumeID` (the label stage 1 mounts by) and `baseName` are
+neutral arguments with the defaults shown. No custom ISO tool: the
+builder adopts nixpkgs' live-media path wholesale.
+
+### `lib.mkRescueNetboot`
+
+```nix
+mkRescueNetboot {
+  nixpkgs
+  system
+  nixfs
+  nixfsLib
+  rescueSystemModule
+  rescueKernel
+  mkUki
+  netbootClosureModule
+}
+```
+
+Returns a `nixosSystem` result for a netboot UKI of the rescue system:
+nixpkgs' netboot module builds the squashfs store inside its netboot
+ramdisk (`config.system.build.netbootRamdisk`, zstd-19 ceiling kept),
+and the UKI carrying it -- `config.system.build.netbootUki` -- is built
+by the consumer's `mkUki` with `"${netbootRamdisk}/initrd"` as its
+initrd and a neutral `osReleaseText` (`ID=nixrescue`). How the store is
+discovered at boot is not re-implemented here: the stage-1
+closure-discovery unit comes from the `netbootClosureModule` argument
+(nixboot's generic netboot closure module, being cut in
+`corbet-nix/nixboot-corbet-ch`), and generic UKI assembly there likewise
+owns the custom-initrd `mkUki` shape. Both arguments are required with
+no default that reaches a private host: `null` fails at builder-call
+time naming the nixboot deployer to source them from. nixboot is not a
+hard input of this repo -- a consumer passes `inputs.nixboot.lib.mkUki`
+and nixboot's closure module in, exactly as it passes `mkUki` to
+`lib.mkRelease`. If nixboot's netboot slice has not landed yet, wire
+against its documented shape (`mkUki { pkgs, name, toplevel, initrd,
+osReleaseText, kernelParamFiles ? }` plus a closure module defining the
+discovery unit); this composition needs no change when it lands.
+nixpkgs' `netbootIpxeScript` and `kexecTree` outputs are kept.
+
 ## Example and firmware
 
 `examples/rescue` is a generic `nixosConfigurations.rescue` (x86_64-linux),
@@ -461,6 +550,7 @@ entries below exist only on `x86_64-linux`.
 | `eval-tests` | Evaluation-only tests of `modules/nixrescue.nix`: defaults, assertions, generated packages, sshd gating, GUI pointer, vault helper, and the removed `builtAt` option. |
 | `rescue-system` | Eval/build tests of `modules/rescue-system.nix` on a minimal consumer configuration: unlock units, the keyring passphrase cache, operator keys, the sshd Match block, mesh on/off, and the required-operator failure. |
 | `slot` | Eval/build tests of `lib/mkSlotRescue.nix` (the generic slot wrapper): forced keys/sshd, the headless GUI, the self-test WiFi SSID and passphrase guard, the ESP-profile import, Thunderbolt ordering, the boot diagnosis, `bundle = null`, and the required-SSID failure. |
+| `rescue-media` | Eval tests of `lib/mkRescueKernel.nix`, `lib/mkRescueIso.nix` and `lib/mkRescueNetboot.nix` over fake kernel/ZFS fixtures: kernel-minimum and ZFS-matching failures, the rendered ISO (EFI/USB bootable, volumeID, zstd-19, `copytoram`, forced timeout), and the netboot config (injected closure unit, UKI built via the injected `mkUki` stub with the netboot ramdisk). |
 | `usb-image` | Builds a USB image from a fake release with `lib/mkUsbImage.nix`: GPT partitions and GUIDs, ESP contents (`BOOTX64.EFI`, the UKI entry, loader entries including the debug entry with the release `init=` and digest), the slot bytes, and the `slotMiB = 1` size-gate refusal. |
 | `rescue-vm-test` | A direct-boot QEMU VM reaches `multi-user.target`, sshd accepts the operator key, the nixfs toolchain runs, the GUI launcher runs, `nixrescue-release-info` fails without a UKI, and a synthetic LUKS + btrfs disk is found, unlocked, mounted, and read back. |
 | `rescue-uefi-boot-vm-test` | OVMF loads a real UKI from a real ESP. The initrd honours a pointer, falls back on a bad pointer, authenticates the signed byte range, uses the RAM copy, mounts a writable overlay, and loads the Nix database. It rejects a valid squashfs carrying the wrong signed digest. |
