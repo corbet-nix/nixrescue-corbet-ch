@@ -63,6 +63,13 @@ let
     };
   };
 
+  cfg-ready = evalFor {
+    nixrescue = {
+      enable = true;
+      readyLine = "FixtureReady";
+    };
+  };
+
   results = [
     (check "disabled by default" (!(evalFor { }).nixrescue.enable) "nixrescue.enable defaulted to true")
 
@@ -145,6 +152,27 @@ let
     (check "disabled entirely renders no nixrescue config at all"
       (!(evalFor { nixrescue.enable = false; }).services.openssh.enable or false)
       "services.openssh.enable should not be forced on when nixrescue.enable is false")
+
+    (check "the ready-marker script renders the generic default marker"
+      (lib.hasInfix "NIXRESCUE-READY release="
+        (cfg-headless.systemd.services.nixrescue-ready-marker.script or ""))
+      "the default readyLine must print the generic marker the VM gate defaults to")
+
+    (check "a readyLine override renders only the override"
+      (lib.hasInfix "FixtureReady release="
+        (cfg-ready.systemd.services.nixrescue-ready-marker.script or "")
+      && !(lib.hasInfix "NIXRESCUE-READY release="
+        (cfg-ready.systemd.services.nixrescue-ready-marker.script or "")))
+      "nixrescue.readyLine must replace, not append to, the generic marker")
+
+    (check "an empty readyLine is refused"
+      (evalFailsBuild {
+        nixrescue = {
+          enable = true;
+          readyLine = "";
+        };
+      })
+      "nixrescue.readyLine must not be empty")
   ];
 
   allResults = results;

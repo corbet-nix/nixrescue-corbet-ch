@@ -161,6 +161,20 @@ in
       };
     };
 
+    readyLine = lib.mkOption {
+      type = lib.types.str;
+      default = "NIXRESCUE-READY";
+      description = ''
+        The machine-readable ready marker printed by the
+        `nixrescue-ready-marker` service on the console, on ttyS0 and to
+        the journal as soon as stage 2 is up. A consumer's VM gate
+        (`lib.mkVmGate`'s `readyLine` argument) must be given the same
+        value, so set one value in the consumer's values file and pass it
+        to both `nixrescue.readyLine` and `mkVmGate { readyLine = ...; }`.
+        The default is the generic marker for the example.
+      '';
+    };
+
   };
 
   config = lib.mkIf cfg.enable {
@@ -273,8 +287,8 @@ in
       nixrescue: run nixrescue-release-info for the authenticated release identity
     '';
 
-    # One machine-readable line on the console and on ttyS0 as soon as stage 2 is up. The QEMU boot
-    # test (B) of the fleet reconciler reads it from the serial log; a human at a console sees the
+    # One machine-readable line on the console and on ttyS0 as soon as stage 2 is up. A consumer's
+    # VM gate reads it from the serial log; a human at a console sees the
     # same line. It names what the initrd authenticated, not what a file claims.
     systemd.services.nixrescue-ready-marker = {
       description = "nixrescue: announce the authenticated release and the resolved slot";
@@ -289,7 +303,7 @@ in
         device="$(sed -n 's/^device=//p' /run/nixrescue-active-slot-info 2>/dev/null | head -n1 || true)"
         mode="$(sed -n 's/^mode=//p' /run/nixrescue-active-slot-info 2>/dev/null | head -n1 || true)"
         label="$(lsblk -dnro PARTLABEL "$device" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
-        msg="FLEET-RESCUE-READY release=''${digest:-unknown} slot=''${device:-unknown} label=''${label:-unknown} mode=''${mode:-unknown} boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+        msg="${cfg.readyLine} release=''${digest:-unknown} slot=''${device:-unknown} label=''${label:-unknown} mode=''${mode:-unknown} boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
         printf '%s\n' "$msg" > /dev/console 2>/dev/null || true
         [ -c /dev/ttyS0 ] && printf '%s\n' "$msg" > /dev/ttyS0 2>/dev/null || true
         printf '%s\n' "$msg"
@@ -307,6 +321,10 @@ in
           nixrescue.vault.device must be an absolute /dev path (a by-id or
           by-partlabel symlink under /dev is fine) -- got: ${toString cfg.vault.device}
         '';
+      }
+      {
+        assertion = cfg.readyLine != "";
+        message = "nixrescue.readyLine must not be empty";
       }
     ];
   };

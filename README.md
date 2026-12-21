@@ -159,6 +159,7 @@ historyKeep = 1;
 | `nixrescue.ssh.credentialName` | string matching `[A-Za-z0-9_.-]+` | `"nixboot-initrd-hostkey"` | Credential name shared with systemd-stub on the ESP and the nixboot seal service. |
 | `nixrescue.vault.device` | null or string | `null` | Block device to open as the vault; must be an absolute `/dev/` path; `null` means no vault. |
 | `nixrescue.vault.unlockTimeoutSec` | positive integer | `120` | Seconds to wait for the vault passphrase before continuing as a local-only rescue. |
+| `nixrescue.readyLine` | string | `"NIXRESCUE-READY"` | Machine-readable ready marker printed by `nixrescue-ready-marker`; required by the VM gate, which must be given the same value via `mkVmGate { readyLine = ...; }`. Must not be empty. |
 
 When enabled, the module also sets the boot `PRETTY_NAME` to `nixrescue`,
 installs `nixrescue-release-info`, adds `nixrescue-launch-gui` when
@@ -545,7 +546,9 @@ appears on the serial log before the timeout.
 `readyLine` is the consumer module's own ready marker: the generic
 default suits the example, and a consumer whose rescue module prints a
 different marker passes that marker here -- no fleet string is baked
-in. `expectedKernel`, when set, makes image mode (`--slot-image`)
+in. A consumer sets one value in its values file and passes it both to
+`nixrescue.readyLine` and to `mkVmGate { readyLine = ...; }`.
+`expectedKernel`, when set, makes image mode (`--slot-image`)
 additionally require the guest kernel banner to name exactly that
 kernel release (the text `uname -r` reports); when `null` the kernel
 check is skipped. Vault images are produced by the consumer's own
