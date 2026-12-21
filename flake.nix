@@ -37,6 +37,19 @@
     nixscroll.inputs.cscroll.url = "git+https://git.corbet.ch/corbet-libre/cscroll.git?ref=main";
     nixscroll.inputs.nixpkgs.follows = "nixpkgs";
 
+    # nixtest is a lib-only test fixture, reached only from `checks`.
+    # A different CATEGORY of input from nixscroll above: an input rather than a
+    # vendored copy, deliberately: a hand-kept copy of nixtest.lib.mkPurityChecks
+    # silently stopped matching the original once (it never gained the `factPaths`
+    # plain-data proof the real one grew), so a derivation sitting in
+    # nixstorage.disks would have passed silently while the check still reported success.
+    # One recipe taken as a dependency cannot drift from itself the way a hand-kept
+    # copy did.
+    nixtest = {
+      url = "git+https://git.corbet.ch/corbet-nix/nixtest-corbet-ch.git";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     # NOT an input: nixdesktop. The three-layer model this family's other desktop consumers use
     # (a compositor repo owns its own config; nixdesktop owns policy plus a platform backend that
     # resolves roles into packages) is exactly right for a rescue too, in principle -- but at the
@@ -56,7 +69,7 @@
     # function with no module-system dependency either.
   };
 
-  outputs = { self, nixpkgs, nixfs, nixboot, nixscroll }:
+  outputs = { self, nixpkgs, nixfs, nixboot, nixscroll, nixtest }:
     let
       lib = nixpkgs.lib;
       supportedSystems = [ "x86_64-linux" "aarch64-linux" ];
@@ -199,6 +212,7 @@
           nixfsFlake = nixfs;
           nixfsModule = nixfs.nixosModules.default;
           mkUki = nixboot.lib.mkUki;
+          nixtestLib = nixtest.lib;
           overlayStoreModule = self.nixosModules.overlayStore;
           selftestModule = self.nixosModules.selftest;
           mkReconciler = self.lib.mkReconciler;

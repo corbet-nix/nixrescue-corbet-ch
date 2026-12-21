@@ -89,8 +89,11 @@
 # testable in a VM: firmware binding to a real GPU/radio -- this project's
 # design record's own accepted gap, closed by one supervised human boot per
 # physical target instead (docs/design.md, "Testing philosophy").
+#
+# The test disk assembly is performed by nixtest.lib.mkEfiDisk, lifted from
+# nixtest-corbet-ch and generalised there.
 
-{ pkgs, lib, nixpkgs, nixrescueModule, overlayStoreModule, mkUki }:
+{ pkgs, lib, nixpkgs, nixrescueModule, overlayStoreModule, mkUki, nixtestLib }:
 
 let
   testPointerHonouredSlot = "nixrescue-b";
@@ -114,6 +117,17 @@ pkgs.testers.nixosTest {
         comp = "zstd -Xcompression-level 3";
       };
 
+      # For the fallback disk: a corrupted version of rescueSquashfs with a wrong
+      # signed digest. The resolver must detect this and fall back to slot-a.
+      # This is a structurally valid squashfs with a modified padding byte
+      # covered by the signed digest.
+      corruptedSquashfs = pkgs.runCommand "corrupted-slot-a" { } ''
+        cp --no-preserve=mode ${rescueSquashfs} corrupted-slot-a
+        image_size=$(stat -c%s corrupted-slot-a)
+        printf '\001' | dd of=corrupted-slot-a bs=1 seek="$((image_size - 1))" conv=notrunc status=none
+        mv corrupted-slot-a $out
+      '';
+
       imageKernelParams = pkgs.runCommand "nixrescue-test-image-kernel-params" { } ''
         image_hash=$(sha256sum ${rescueSquashfs} | cut -d' ' -f1)
         image_size=$(stat -c%s ${rescueSquashfs})
@@ -131,74 +145,35 @@ pkgs.testers.nixosTest {
         kernelParamFiles = [ imageKernelParams ];
       };
 
-      # ── The synthetic disk: one ESP + two raw slot partitions ────────────
-      # Single virtio-blk disk -> deterministic /dev/vda1 (ESP) /vda2
-      # (slot-a) /vda3 (slot-b) partition numbering, so the initrd's own
-      # resolver service never needs blkid or
-      # partlabel lookups to find them.
-      mkTestDisk =
-        { name, pointerValue, corruptSlotA }:
-        pkgs.runCommand "nixrescue-test-disk-${name}"
-          {
-            nativeBuildInputs = [
-              pkgs.gptfdisk
-              pkgs.dosfstools
-              pkgs.mtools
-              pkgs.gawk
-              pkgs.coreutils
-            ];
-          }
-          ''
-            set -euo pipefail
+      # The pointer-honoured disk: points at slot-b (nixrescue-b), slot-a is clean
+      pointerDisk = nixtestLib.mkEfiDisk {
+        inherit pkgs lib;
+        ukiFile = builtUki;
+        extraEspFiles = { "EFI/nixrescue/current" = pkgs.writeText "nixrescue-test-pointer-${testPointerHonouredSlot}" testPointerHonouredSlot; };
+        slots = [
+          { name = "nixrescue-a"; content = rescueSquashfs; }
+          { name = "nixrescue-b"; content = rescueSquashfs; }
+        ];
+      };
 
-            espSizeMiB=$(( ( $(stat -c%s ${builtUki}) / 1048576 ) + 16 ))
-            slotSizeMiB=$(( ( $(stat -c%s ${rescueSquashfs}) / 1048576 ) + 16 ))
+      # The fallback disk: pointer points at slot-a (nixrescue-a), which has a corrupted squashfs
+      fallbackDisk = nixtestLib.mkEfiDisk {
+        inherit pkgs lib;
+        ukiFile = builtUki;
+        extraEspFiles = { "EFI/nixrescue/current" = pkgs.writeText "nixrescue-test-pointer-${testFallbackPointerSlot}" testFallbackPointerSlot; };
+        slots = [
+          { name = "nixrescue-a"; content = corruptedSquashfs; }
+          { name = "nixrescue-b"; content = rescueSquashfs; }
+        ];
+      };
 
-            truncate -s "''${espSizeMiB}MiB" esp.img
-            mkfs.vfat -F32 -n NIXRESCUE esp.img
-            mmd -i esp.img ::EFI
-            mmd -i esp.img ::EFI/BOOT
-            mmd -i esp.img ::EFI/nixrescue
-            mcopy -i esp.img ${builtUki} ::EFI/BOOT/BOOTX64.EFI
-            printf '%s' "${pointerValue}" > pointer-file
-            mcopy -i esp.img pointer-file ::EFI/nixrescue/current
-
-            diskSizeMiB=$(( 2 + espSizeMiB + slotSizeMiB + slotSizeMiB ))
-            truncate -s "''${diskSizeMiB}MiB" disk.img
-
-            sgdisk -o disk.img
-            sgdisk -n "1:0:+''${espSizeMiB}MiB" -t 1:ef00 -c 1:NIXRESCUE-ESP disk.img
-            sgdisk -n "2:0:+''${slotSizeMiB}MiB" -t 2:8300 -c 2:nixrescue-a disk.img
-            sgdisk -n "3:0:+''${slotSizeMiB}MiB" -t 3:8300 -c 3:nixrescue-b disk.img
-            sgdisk -p disk.img 1>&2
-
-            p1=$(sgdisk -i 1 disk.img | awk '/^First sector:/ {print $3}')
-            p2=$(sgdisk -i 2 disk.img | awk '/^First sector:/ {print $3}')
-            p3=$(sgdisk -i 3 disk.img | awk '/^First sector:/ {print $3}')
-
-            dd if=esp.img of=disk.img bs=512 seek="$p1" conv=notrunc status=none
-
-            ${lib.optionalString (!corruptSlotA) ''
-              dd if=${rescueSquashfs} of=disk.img bs=512 seek="$p2" conv=notrunc status=none
-            ''}
-            ${lib.optionalString corruptSlotA ''
-              # Keep a structurally valid squashfs with the expected init pathname, but alter one
-              # padding byte covered by the signed digest. Pathname/superblock probing would accept
-              # it; cryptographic image binding must reject it before mount.
-              cp --no-preserve=mode ${rescueSquashfs} corrupted-slot-a
-              image_size=$(stat -c%s corrupted-slot-a)
-              printf '\001' | dd of=corrupted-slot-a bs=1 seek="$((image_size - 1))" conv=notrunc status=none
-              dd if=corrupted-slot-a of=disk.img bs=512 seek="$p2" conv=notrunc status=none
-              echo "nixrescue test disk (${name}): slot-a has a valid superblock but a wrong signed digest" 1>&2
-            ''}
-            dd if=${rescueSquashfs} of=disk.img bs=512 seek="$p3" conv=notrunc status=none
-
-            mkdir -p $out
-            mv disk.img $out/disk.img
-          '';
     in
     {
-      imports = [ nixrescueModule overlayStoreModule ];
+      imports = [
+        pointerDisk.node
+        nixrescueModule
+        overlayStoreModule
+      ];
 
       nixrescue = {
         enable = true;
@@ -221,21 +196,7 @@ pkgs.testers.nixosTest {
       documentation.enable = false;
       documentation.nixos.enable = false;
 
-      # ── real UEFI firmware, a real disk, no host-store sharing ──────────
-      # This exact combination (useEFIBoot without useBootLoader,
-      # directBoot.enable = false, mountHostNixStore = false,
-      # virtualisation.fileSystems forced empty so the imported overlay module's own
-      # fileSystems are what actually apply) is copied from nixpkgs'
-      # own nixos/tests/qemu-vm-external-disk-image.nix -- the house
-      # reference for "boot a nixosTest node off a disk image this module
-      # didn't build itself".
-      virtualisation.useEFIBoot = true;
-      virtualisation.directBoot.enable = false;
-      virtualisation.mountHostNixStore = false;
-      virtualisation.fileSystems = lib.mkForce { };
-      # virtualisation.useSecureBoot already defaults to false, which is what
-      # this test needs (the UKI above is unsigned) -- left at its default
-      # rather than restated.
+      # Keep vm settings: memory, cores
       virtualisation.memorySize = 2048;
       virtualisation.cores = 2;
 
@@ -248,16 +209,8 @@ pkgs.testers.nixosTest {
       # imported overlay module's `nixrescue-register-nix-paths` is the one doing the real work.
       systemd.services.register-nix-paths.enable = false;
 
-      system.build.testDiskPointerHonoured = mkTestDisk {
-        name = "pointer-honoured";
-        pointerValue = testPointerHonouredSlot; # nixrescue-b -- NOT what naive probing would find first
-        corruptSlotA = false;
-      };
-      system.build.testDiskFallback = mkTestDisk {
-        name = "fallback";
-        pointerValue = testFallbackPointerSlot; # nixrescue-a -- the one this disk corrupts
-        corruptSlotA = true;
-      };
+      system.build.testDiskPointerHonoured = pointerDisk.diskImage;
+      system.build.testDiskFallback = fallbackDisk.diskImage;
     };
 
   testScript =

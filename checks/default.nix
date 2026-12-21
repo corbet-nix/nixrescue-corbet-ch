@@ -35,7 +35,7 @@
 #                               GPT medium, including the no-mutation reject
 #                               path and repeat idempotence.
 
-{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, mkSlotRescue ? null, mkUsbImage ? null, mkRescueKernel ? null, mkRescueIso ? null, mkRescueNetboot ? null, mkVmGate ? null, nixfsFlake ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
+{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, nixtestLib, mkSlotRescue ? null, mkUsbImage ? null, mkRescueKernel ? null, mkRescueIso ? null, mkRescueNetboot ? null, mkVmGate ? null, nixfsFlake ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
 
 {
   eval-tests = import ./eval-tests.nix {
@@ -79,7 +79,7 @@
   };
 
   rescue-uefi-boot-vm-test = import ./rescue-uefi-boot-vm-test.nix {
-    inherit pkgs lib nixpkgs nixrescueModule overlayStoreModule mkUki;
+    inherit pkgs lib nixpkgs nixrescueModule overlayStoreModule mkUki nixtestLib;
   };
 
   # The slot-choice policy (which slot is written, when the pointer moves) against table fixtures.

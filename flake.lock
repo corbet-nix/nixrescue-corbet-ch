@@ -243,6 +243,26 @@
         "url": "https://git.corbet.ch/corbet-nix/nixscroll-corbet-ch.git"
       }
     },
+    "nixtest": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797828116,
+        "narHash": "sha256-L33Gf2Uf3fsfo9oWjCQQRr2DclSQrkI5VR17SiJbgjo=",
+        "ref": "refs/heads/main",
+        "rev": "2a8ad7d546d4c69f3b7f2484eadc5019e02e5c6b",
+        "revCount": 36,
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixtest-corbet-ch.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://git.corbet.ch/corbet-nix/nixtest-corbet-ch.git"
+      }
+    },
     "pre-commit-hooks-nix": {
       "inputs": {
         "flake-compat": [
@@ -310,7 +330,8 @@
         "nixboot": "nixboot",
         "nixfs": "nixfs",
         "nixpkgs": "nixpkgs",
-        "nixscroll": "nixscroll"
+        "nixscroll": "nixscroll",
+        "nixtest": "nixtest"
       }
     },
     "scroll-flake": {
