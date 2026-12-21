@@ -123,6 +123,14 @@
       # consumers -- see lib/mkRescueIso.nix / lib/mkRescueNetboot.nix).
       lib.mkRescueIso = import ./lib/mkRescueIso.nix;
       lib.mkRescueNetboot = import ./lib/mkRescueNetboot.nix;
+      # The machine QEMU/KVM boot gate (B) for a written slot or slot
+      # image: boots the destined UKI on a throwaway GPT disk (ESP plus
+      # the slot under its PARTLABEL, plus an optional consumer-made
+      # vault) and passes only when the ready line for the exact release
+      # appears. A consumer passes it as `selfTest.vmTest.command` to
+      # lib.mkReconciler; the ready line and the expected kernel are
+      # arguments, never baked-in fleet values. See lib/vmGate.nix.
+      lib.mkVmGate = import ./lib/vmGate.nix;
 
       # The firmware curation mechanism, exposed so a consumer can inspect or reuse the subtree
       # list without re-reading the file -- same reason nixfs exposes its own catalogue this way
@@ -163,7 +171,18 @@
 
       # Buildable on its own (`nix build .#curatedFirmware`) so the curated set can be inspected --
       # or its size measured -- without pulling in the rest of the example toplevel.
-      packages.${rescueSystem}.curatedFirmware = curatedFirmware;
+      packages.${rescueSystem} = {
+        curatedFirmware = curatedFirmware;
+
+        # The example gate build (x86_64 only, like the rescue itself):
+        # lib/vmGate.nix bakes in the x86_64 OVMF firmware paths, so --
+        # matching the example's architecture limit -- only
+        # packages.x86_64-linux.vmGate is exported. A consumer on another
+        # architecture calls self.lib.mkVmGate with its own pkgs instead.
+        vmGate = self.lib.mkVmGate {
+          pkgs = pkgsFor rescueSystem;
+        };
+      };
 
       checks = forAllSystems (system:
         import ./checks {
@@ -176,6 +195,7 @@
           mkRescueKernel = self.lib.mkRescueKernel;
           mkRescueIso = self.lib.mkRescueIso;
           mkRescueNetboot = self.lib.mkRescueNetboot;
+          mkVmGate = self.lib.mkVmGate;
           nixfsFlake = nixfs;
           nixfsModule = nixfs.nixosModules.default;
           mkUki = nixboot.lib.mkUki;

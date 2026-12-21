@@ -51,9 +51,11 @@ hard dependency of the library.
 | `lib.mkRescueKernel` | `lib/mkRescueKernel.nix` (the kernel/ZFS pairing guards). |
 | `lib.mkRescueIso` | `lib/mkRescueIso.nix` (the hybrid live ISO builder). |
 | `lib.mkRescueNetboot` | `lib/mkRescueNetboot.nix` (the netboot UKI builder). |
+| `lib.mkVmGate` | `lib/vmGate.nix` (the machine QEMU/KVM boot gate). |
 | `lib.firmware` | `lib/firmware.nix` (`subtrees`, `mkCuratedFirmware`). |
 | `nixosConfigurations.rescue` | the generic example, x86_64-linux only. |
 | `packages.x86_64-linux.curatedFirmware` | the curated firmware derivation. |
+| `packages.x86_64-linux.vmGate` | the machine VM gate (x86_64 only; see `lib.mkVmGate`). |
 | `checks.<system>.*` | the checks described below. |
 | `formatter.<system>` | `nixpkgs-fmt`. |
 
@@ -519,6 +521,72 @@ osReleaseText, kernelParamFiles ? }` plus a closure module defining the
 discovery unit); this composition needs no change when it lands.
 nixpkgs' `netbootIpxeScript` and `kexecTree` outputs are kept.
 
+### `lib.mkVmGate`
+
+```nix
+mkVmGate {
+  pkgs
+  readyLine ? "NIXRESCUE-READY"
+  expectedKernel ? null
+  vaultLabel ? "nixvault"
+}
+```
+
+Builds `nixrescue-vm-gate`, the machine QEMU/KVM boot gate (B) for a
+written rescue slot or slot image. It builds a throwaway GPT disk in the
+caller's work directory -- a FAT ESP carrying the destined UKI at the
+removable-media fallback path (`EFI/BOOT/BOOTX64.EFI`), one slot
+partition labelled with the slot's PARTLABEL holding a byte copy of the
+slot, and, when a vault image is supplied, one vault partition -- boots
+that disk under OVMF (KVM when available), and passes only when the
+rescue's ready line for the exact release digest (and slot label)
+appears on the serial log before the timeout.
+
+`readyLine` is the consumer module's own ready marker: the generic
+default suits the example, and a consumer whose rescue module prints a
+different marker passes that marker here -- no fleet string is baked
+in. `expectedKernel`, when set, makes image mode (`--slot-image`)
+additionally require the guest kernel banner to name exactly that
+kernel release (the text `uname -r` reports); when `null` the kernel
+check is skipped. Vault images are produced by the consumer's own
+tooling and passed in with `--vault`; this builder never makes one.
+
+Wire it as the reconciler's B command (`selfTest.vmTest.command`):
+
+```nix
+selfTest.vmTest.command = "${vmGate}/bin/nixrescue-vm-gate";
+```
+
+`lib.mkReconciler`'s VM tool invokes that command with `--release
+<digest> --size <bytes> --device <slot> --label <partlabel> --uki
+<staged UKI> --work <dir> --timeout <sec>` (plus `--vault <file>` on an
+atomic medium).
+
+| Argument | Required | Purpose |
+| --- | --- | --- |
+| `--release <sha256>` | yes | Release image SHA-256 (64 hexadecimal characters). |
+| `--size <bytes>` | yes | Release image size in bytes (positive integer). |
+| `--label <partlabel>` | yes | Slot PARTLABEL the guest must resolve. |
+| `--uki <file>` | yes | Destined UKI, booted from the ESP fallback path. |
+| `--work <dir>` | yes | Scratch directory for the temporary disk and serial log. |
+| `--device <block device>` | one of the two | Slot mode: bytes are copied out of the device (`--size` of them). |
+| `--slot-image <file>` | one of the two | Image mode: a raw slot image file whose byte size must equal `--size`. |
+| `--vault <file>` | no | Consumer-made vault image, attached as the `vaultLabel` partition. |
+| `--remote <host>` | no | Run the gate on this host over ssh; the consumer supplies the host (no host or address is baked in). The gate closure is copied there with `nix copy`, the UKI/slot image/vault with scp, and the gate runs itself there with `--local`. |
+| `--local` | no | Force local execution (used by the remote leg itself). |
+| `--timeout <seconds>` | no | Boot timeout (default 900). |
+
+Exit codes: `0` the ready line for this release was seen (image mode:
+and the expected kernel, when configured); `1` boot finished or timed
+out without it, a kernel mismatch, or an operational failure (disk
+build, QEMU, the remote leg); `2` usage/argument validation, `--help`
+included.
+
+`packages.x86_64-linux.vmGate` is the example build of the gate for the
+rescue system (x86_64 only, matching the example's architecture limit:
+lib/vmGate.nix bakes in the x86_64 OVMF firmware paths). A consumer on
+another architecture calls `lib.mkVmGate` with its own `pkgs`.
+
 ## Example and firmware
 
 `examples/rescue` is a generic `nixosConfigurations.rescue` (x86_64-linux),
@@ -552,6 +620,7 @@ entries below exist only on `x86_64-linux`.
 | `slot` | Eval/build tests of `lib/mkSlotRescue.nix` (the generic slot wrapper): forced keys/sshd, the headless GUI, the self-test WiFi SSID and passphrase guard, the ESP-profile import, Thunderbolt ordering, the boot diagnosis, `bundle = null`, and the required-SSID failure. |
 | `rescue-media` | Eval tests of `lib/mkRescueKernel.nix`, `lib/mkRescueIso.nix` and `lib/mkRescueNetboot.nix` over fake kernel/ZFS fixtures: kernel-minimum and ZFS-matching failures, the rendered ISO (EFI/USB bootable, volumeID, zstd-19, `copytoram`, forced timeout), and the netboot config (injected closure unit, UKI built via the injected `mkUki` stub with the netboot ramdisk). |
 | `usb-image` | Builds a USB image from a fake release with `lib/mkUsbImage.nix`: GPT partitions and GUIDs, ESP contents (`BOOTX64.EFI`, the UKI entry, loader entries including the debug entry with the release `init=` and digest), the slot bytes, and the `slotMiB = 1` size-gate refusal. |
+| `vm-gate` | Builds `lib/vmGate.nix` (`nixrescue-vm-gate`, shellchecked by the build) and proves argument validation exits 2 with usage (`--help`/no-args, bad digest, missing `--device`/`--slot-image`), `--remote` as a pure argument, and no remote hostname/address or fleet literal in the built script. Does not boot QEMU. |
 | `rescue-vm-test` | A direct-boot QEMU VM reaches `multi-user.target`, sshd accepts the operator key, the nixfs toolchain runs, the GUI launcher runs, `nixrescue-release-info` fails without a UKI, and a synthetic LUKS + btrfs disk is found, unlocked, mounted, and read back. |
 | `rescue-uefi-boot-vm-test` | OVMF loads a real UKI from a real ESP. The initrd honours a pointer, falls back on a bad pointer, authenticates the signed byte range, uses the RAM copy, mounts a writable overlay, and loads the Nix database. It rejects a valid squashfs carrying the wrong signed digest. |
 | `slot-choice` | The table-driven slot-choice policy in `lib/slot-choice.sh`, the same code embedded in the reconciler. |

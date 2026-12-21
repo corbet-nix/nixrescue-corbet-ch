@@ -35,7 +35,7 @@
 #                               GPT medium, including the no-mutation reject
 #                               path and repeat idempotence.
 
-{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, mkSlotRescue ? null, mkUsbImage ? null, mkRescueKernel ? null, mkRescueIso ? null, mkRescueNetboot ? null, nixfsFlake ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
+{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, mkSlotRescue ? null, mkUsbImage ? null, mkRescueKernel ? null, mkRescueIso ? null, mkRescueNetboot ? null, mkVmGate ? null, nixfsFlake ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
 
 {
   eval-tests = import ./eval-tests.nix {
@@ -66,6 +66,12 @@
   # size gate.
   usb-image = import ./usb-image.nix {
     inherit pkgs lib mkUsbImage;
+  };
+
+  # The machine VM gate (lib/vmGate.nix): argument validation and the
+  # no-baked-host contract. Does not boot QEMU.
+  vm-gate = import ./vm-gate.nix {
+    inherit pkgs lib mkVmGate;
   };
 
   rescue-vm-test = import ./rescue-vm-test.nix {
