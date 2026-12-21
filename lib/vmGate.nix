@@ -231,9 +231,13 @@ pkgs.writeShellApplication {
       log "running the gate on $remote (slot image, UKI and closure staged there)"
       # The remote leg always arrives as --slot-image; without this the
       # originating slot-mode invocation would suddenly owe the image-mode
-      # kernel check. Carry the caller's kernel_check choice across.
+      # kernel check (kernel_check defaults to yes and is never cleared
+      # for --device). Forward --no-kernel-check whenever the caller is
+      # in slot mode or explicitly skipped the check.
       kernel_args=()
-      [ "$kernel_check" = yes ] || kernel_args=(--no-kernel-check)
+      if [ -n "$device" ] || [ "$kernel_check" = no ]; then
+        kernel_args=(--no-kernel-check)
+      fi
       rc=0
       ssh "$remote" "$gate_root/bin/nixrescue-vm-gate" --local \
         --release "$release" --size "$size" --label "$label" \
@@ -291,12 +295,13 @@ pkgs.writeShellApplication {
     fi
     first_sector() {
       # sgdisk -i prints e.g. "First sector: 2048 (at 1024.0 KiB)"; dd
-      # seek needs only the numeric sector field.
-      local line
+      # seek needs only the numeric sector field. Strip the label, then
+      # let read split on whitespace (''${line#*:} leaves a leading
+      # space, so a naive %% * would empty the field).
+      local line _ label _rest sector
       line="$(sgdisk -i "$1" "$disk" | grep '^First sector:')"
-      line="''${line#*:}"
-      line="''${line%% *}"
-      printf '%s' "$line" | tr -d '[:space:]'
+      read -r _ label sector _rest <<< "$line"
+      printf '%s' "$sector"
     }
     p1="$(first_sector 1)"
     p2="$(first_sector 2)"

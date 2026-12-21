@@ -105,10 +105,11 @@ let
       (evalFailsBuild { nixrescue.system = baseSystem // { vaultDevice = "relative-device"; }; })
       "a vaultDevice that doesn't start with /dev/ should fail the module's own assertion")
 
-    (check "hyphenated operatorUser renders a quoted jq password-hash field"
-      (unlockHyphenPkg != null
-        && lib.hasInfix ".\"op-erator_password_hash\""
-        (builtins.readFile "${unlockHyphenPkg}/bin/nixrescue-unlock"))
+    # The hyphenated-operator script content is verified by the grep in
+    # the build script below (line 177), not by an eval-time readFile:
+    # reading a derivation output during evaluation would be IFD.
+    (check "hyphenated operatorUser renders the unlock package"
+      (unlockHyphenPkg != null)
       "operatorUser may contain a hyphen; .<operator>_password_hash would not parse in jq")
 
     (check "unlock unit is rendered"

@@ -50,8 +50,8 @@ let
 in
 pkgs.runCommand "nixrescue-vm-gate-check"
 {
-  nativeBuildInputs = [ pkgs.coreutils pkgs.gnugrep ];
-  passedCount = "22";
+  nativeBuildInputs = [ pkgs.coreutils pkgs.gnugrep pkgs.gptfdisk ];
+  passedCount = "24";
   inherit slotImage slotImageLink;
 }
   ''
@@ -124,9 +124,13 @@ pkgs.runCommand "nixrescue-vm-gate-check"
     # mkRelease callers pass symlinks (image/uki.efi); the gate must measure
     # the target, so a symlinked slot image of the right size validates and
     # one of the wrong size is refused, never by its link length.
+    # --timeout 15: validation passes (exit is not 2), then the boot of
+    # the zero-filled fixture times out quickly instead of running the
+    # gate's 900 s default under emulation.
     expect_not2 "symlinked --slot-image of the right size passes validation" "$bin" \
       --release ${goodDigest} --size 1048576 --label nixrescue-a \
-      --uki "$slotImageLink" --work "$PWD/work-link-ok" --slot-image "$slotImageLink"
+      --uki "$slotImageLink" --work "$PWD/work-link-ok" --slot-image "$slotImageLink" \
+      --timeout 15
     expect2 "symlinked --slot-image of the wrong size exits 2" "$bin" \
       --release ${goodDigest} --size 2097152 --label nixrescue-a \
       --uki "$slotImage" --work "$PWD/work-link-bad" --slot-image "$slotImageLink"
@@ -202,6 +206,12 @@ pkgs.runCommand "nixrescue-vm-gate-check"
       echo "  FAIL: no way to skip the kernel check on the remote leg" >&2
       fails=$((fails + 1))
     fi
+    if printf '%s\n' "$script" | grep -Eq '\[ -n "\$device" \] \|\| \[ "\$kernel_check" = no \]'; then
+      echo "  ok: remote leg forwards --no-kernel-check from slot mode"
+    else
+      echo "  FAIL: remote leg does not forward --no-kernel-check from slot mode" >&2
+      fails=$((fails + 1))
+    fi
 
     # --- expectedKernel baking ------------------------------------------------
     if "${gateKernel}/bin/nixrescue-vm-gate" --help 2>kernel.err; then rc=0; else rc=$?; fi
@@ -227,6 +237,32 @@ pkgs.runCommand "nixrescue-vm-gate-check"
       --release deadbeef --size 1048576 --device /dev/null \
       --label nixrescue-a --uki "$slotImage" --work "$PWD/work-reconciler" \
       --timeout 900
+
+    # --- first_sector parses real sgdisk output (direct, not masked) -----
+    # Extract first_sector from the built gate and run it against a real
+    # GPT image made here. A failure exits 1 by itself, never via the
+    # expect_not2 wrapper that masked the dd failure before.
+    sed -n '/^first_sector() {$/,/^}$/p' "$bin" > first_sector.sh
+    head -c 67108864 /dev/zero > sector.img
+    sgdisk -o sector.img >/dev/null
+    sgdisk -n 1:0:+32MiB -t 1:ef00 -c 1:ESP sector.img >/dev/null
+    disk=sector.img
+    export disk
+    # shellcheck disable=SC1091
+    . ./first_sector.sh
+    p1="$(first_sector 1)"
+    if [ "$p1" = "2048" ]; then
+      echo "  ok: first_sector parses sgdisk output to 2048"
+    else
+      echo "  FAIL: first_sector returned [$p1], want 2048" >&2
+      fails=$((fails + 1))
+    fi
+    if dd if=/dev/zero of=sector.img bs=512 seek="$p1" count=1 conv=notrunc status=none 2>/dev/null; then
+      echo "  ok: dd seek with the parsed sector succeeds"
+    else
+      echo "  FAIL: dd seek=\"$p1\" failed" >&2
+      fails=$((fails + 1))
+    fi
 
     if [ "$fails" -ne 0 ]; then
       echo "nixrescue vm-gate check FAILED ($fails failures)" >&2
