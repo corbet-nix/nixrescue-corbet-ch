@@ -75,7 +75,7 @@
   };
 
   rescue-vm-test = import ./rescue-vm-test.nix {
-    inherit pkgs nixpkgs nixrescueModule nixfsModule;
+    inherit pkgs nixpkgs nixrescueModule nixfsModule nixtestLib;
   };
 
   rescue-uefi-boot-vm-test = import ./rescue-uefi-boot-vm-test.nix {

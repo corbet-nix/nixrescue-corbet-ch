@@ -8,7 +8,9 @@
 # target, and -- the one that matters most -- the rescue can find, unlock
 # and mount a synthetic broken disk (LUKS + btrfs) it has never seen before,
 # read a file back off it, and do that again after closing it, exactly as
-# it would for a real disk pulled off a dead machine.
+# it would for a real disk pulled off a dead machine. The synthetic
+# broken-disk scenario itself is nixtest.lib.mkBrokenDisk, instantiated
+# in the let block below.
 #
 # A REAL runtime test, not eval-only: ephemeral QEMU via
 # `pkgs.testers.nixosTest` -- nothing persists after the build, no standing
@@ -21,7 +23,7 @@
 # neither, and no VM ever will; that is the one gap this project's design
 # record accepts and closes with a supervised human boot instead.
 
-{ pkgs, nixpkgs, nixrescueModule, nixfsModule }:
+{ pkgs, nixpkgs, nixrescueModule, nixfsModule, nixtestLib }:
 
 let
   # A trivial stand-in for the consumer-supplied GUI package -- proves the
@@ -33,7 +35,16 @@ let
     text = ''echo "nixrescue-test-session: a real consumer points this at its own compositor"'';
   };
 
-  testPassphrase = "nixrescue-test-passphrase";
+  brokenDisk = nixtestLib.mkBrokenDisk {
+    device = "/dev/vdb";
+    filesystem = "btrfs";
+    passphrase = "nixrescue-test-passphrase";
+    mapperName = "nixrescue-test-broken";
+    mountPoint = "/mnt/nixrescue-test";
+    markerName = "proof.txt";
+    markerContent = "hello-from-nixrescue-test";
+    diskSizeMiB = 300;
+  };
 in
 pkgs.testers.nixosTest {
   name = "nixrescue-boot-and-disk-recovery";
@@ -65,7 +76,7 @@ pkgs.testers.nixosTest {
     # Not built-in on every kernel config profile; explicit rather than
     # assumed, since a missing module here would fail this test for a
     # reason that has nothing to do with what it's actually checking.
-    boot.kernelModules = [ "squashfs" "dm-crypt" "dm_mod" ];
+    boot.kernelModules = [ "squashfs" ] ++ brokenDisk.kernelModules;
 
     # nixfs owns filesystems, not LUKS (cryptsetup belongs to nixluks, and its catalogue says so
     # explicitly), yet THIS test's scenario opens a LUKS container with cryptsetup. Declare the
@@ -73,7 +84,7 @@ pkgs.testers.nixosTest {
     environment.systemPackages = [ pkgs.cryptsetup ];
 
     # vdb is the synthetic broken disk (LUKS + btrfs) carved up below.
-    virtualisation.emptyDiskImages = [ 300 ];
+    virtualisation.emptyDiskImages = [ brokenDisk.diskSizeMiB ];
     virtualisation.memorySize = 1024;
     virtualisation.cores = 2;
   };
@@ -107,37 +118,8 @@ pkgs.testers.nixosTest {
 
     with subtest("it can FIND, unlock and mount a synthetic broken disk (LUKS + btrfs)"):
         machine.succeed("test -b /dev/vdb")
-
-        machine.succeed(
-            "echo -n '${testPassphrase}' | "
-            "cryptsetup luksFormat --type luks2 --batch-mode /dev/vdb -"
-        )
-        machine.succeed(
-            "echo -n '${testPassphrase}' | "
-            "cryptsetup open /dev/vdb nixrescue-test-broken -"
-        )
-        machine.succeed("mkfs.btrfs -f /dev/mapper/nixrescue-test-broken")
-        machine.succeed("mkdir -p /mnt/nixrescue-test")
-        machine.succeed("mount /dev/mapper/nixrescue-test-broken /mnt/nixrescue-test")
-        machine.succeed("echo hello-from-nixrescue-test > /mnt/nixrescue-test/proof.txt")
-        machine.succeed("umount /mnt/nixrescue-test")
-        machine.succeed("cryptsetup close nixrescue-test-broken")
-
-        # The actual rescue scenario: rediscover it cold, with no assumption
-        # left over from having just created it above.
-        found = machine.succeed(
-            "blkid -t TYPE=crypto_LUKS -o device"
-        ).strip()
-        assert found == "/dev/vdb", f"expected to FIND the LUKS disk at /dev/vdb, blkid said: {found}"
-
-        machine.succeed(
-            "echo -n '${testPassphrase}' | "
-            f"cryptsetup open {found} nixrescue-test-broken -"
-        )
-        machine.succeed("mount /dev/mapper/nixrescue-test-broken /mnt/nixrescue-test")
-        machine.succeed("grep -q hello-from-nixrescue-test /mnt/nixrescue-test/proof.txt")
-        machine.succeed("umount /mnt/nixrescue-test")
-        machine.succeed("cryptsetup close nixrescue-test-broken")
+        machine.succeed("""${brokenDisk.formatScript}""")
+        machine.succeed("""${brokenDisk.rediscoverScript}""")
 
   '';
 }
