@@ -108,6 +108,9 @@
       nixosModules.overlayStore = ./modules/overlay-store.nix;
       # C: the automatic real-hardware self-test (kernel option nixrescue.selftest).
       nixosModules.selftest = ./modules/selftest.nix;
+      # Keeps the kernel messages of a panic (option nixrescue.crashRecorder). For the MAIN system,
+      # unlike the modules above: it records the panics of the kernel that runs there.
+      nixosModules.crashRecorder = ./modules/crash-recorder.nix;
       nixosModules.default = self.nixosModules.nixrescue;
 
       # Plain release and reconciliation functions keep the content and
@@ -215,6 +218,7 @@
           nixtestLib = nixtest.lib;
           overlayStoreModule = self.nixosModules.overlayStore;
           selftestModule = self.nixosModules.selftest;
+          crashRecorderModule = self.nixosModules.crashRecorder;
           mkReconciler = self.lib.mkReconciler;
           # Only meaningful on rescueSystem -- see checks/default.nix's own handling of null.
           rescueRelease =

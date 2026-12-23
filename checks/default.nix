@@ -35,7 +35,7 @@
 #                               GPT medium, including the no-mutation reject
 #                               path and repeat idempotence.
 
-{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, nixtestLib, mkSlotRescue ? null, mkUsbImage ? null, mkRescueKernel ? null, mkRescueIso ? null, mkRescueNetboot ? null, mkVmGate ? null, nixfsFlake ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
+{ pkgs, lib, nixpkgs, system, nixrescueModule, rescueSystemModule, overlayStoreModule, selftestModule, nixfsModule, mkUki, mkReconciler, nixtestLib, mkSlotRescue ? null, mkUsbImage ? null, mkRescueKernel ? null, mkRescueIso ? null, mkRescueNetboot ? null, mkVmGate ? null, crashRecorderModule, nixfsFlake ? null, rescueRelease ? null, slotSizeMiB ? 1024 }:
 
 {
   eval-tests = import ./eval-tests.nix {
@@ -128,6 +128,16 @@
   reconciler-vm-test = import ./reconciler-vm-test.nix {
     inherit pkgs lib mkReconciler;
   };
+} // lib.optionalAttrs (system == "x86_64-linux") {
+  # The crash recorder (modules/crash-recorder.nix): off changes nothing, on demands the machine's facts.
+  crash-recorder = import ./crash-recorder.nix {
+    inherit pkgs nixpkgs crashRecorderModule;
+  };
+
+  # Its patched vmcore-dmesg on damaged message buffers: messages of the buffer and nothing else.
+  crash-recorder-reader = pkgs.runCommand "nixrescue-crash-recorder-reader" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    python3 -I ${./crash-recorder-reader.py} ${import ../lib/crashRecorderReader.nix pkgs}/bin/vmcore-dmesg | tee $out
+  '';
 } // lib.optionalAttrs (rescueRelease != null) {
   # Building the bundle proves mkRelease rejects a UKI that does not embed its image digest/size.
   release-contract = rescueRelease.bundle;

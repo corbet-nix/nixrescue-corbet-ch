@@ -10,7 +10,9 @@ nixrescue is the cold-mode rescue layer of the nix\* family. It provides:
   hardware;
 - two plain library functions, `lib.mkRelease` and `lib.mkReconciler`, that
   build an immutable release and write/reconcile it onto a medium;
-- a curated firmware set and an example rescue configuration.
+- a curated firmware set and an example rescue configuration;
+- a crash recorder for the main system, which keeps the kernel messages of a
+  panic.
 
 It owns rescue content, slot resolution, reconciliation, and the self-test.
 It does not implement transport, activation, or ordering of releases between
@@ -44,6 +46,7 @@ hard dependency of the library.
 | `nixosModules.rescueSystem` | `modules/rescue-system.nix` (the medium-agnostic rescue system). |
 | `nixosModules.overlayStore` | `modules/overlay-store.nix`. |
 | `nixosModules.selftest` | `modules/selftest.nix`. |
+| `nixosModules.crashRecorder` | `modules/crash-recorder.nix` (for the main system). |
 | `lib.mkRelease` | `lib/mkRelease.nix`. |
 | `lib.mkReconciler` | `lib/mkReconciler.nix`. |
 | `lib.mkSlotRescue` | `lib/mkSlotRescue.nix` (the generic slot wrapper). |
@@ -255,6 +258,62 @@ IPv4 address, sshd, and ESP writability. It writes a JSON result and a boot
 log to the ESP and reboots. A stage-1 watchdog and a stage-2 timer enforce
 `timeoutSec`; the self-test UKI also carries `panic=10` and
 `systemd.watchdog_sec=60`.
+
+## Crash recorder
+
+`nixosModules.crashRecorder` is for the **main** system, not for the rescue. It
+keeps the kernel's last messages when that system panics, for a fault that
+leaves nothing in the logs or in the firmware's store.
+
+A part of the memory is reserved at boot (`crashkernel=`), and a reserve kernel,
+the same image as the booted one, is loaded there with a small initrd. A panic
+starts it. It reads the messages of the crashed kernel from `/proc/vmcore`,
+prints them to the serial port (the last 64 KiB first), writes them to
+`crash/<date>.txt` on a vfat filesystem, usually the boot partition, and
+restarts the machine.
+
+**It saves kernel messages and nothing else.** The memory image holds disk keys
+and the filesystem is not encrypted: no dump of the memory is written, the
+reserve system has no network, no shell and no way to unlock anything, and the
+reader (a patched `vmcore-dmesg`) prints nothing from a damaged message buffer
+that it cannot show to be a message.
+
+The reader is [kexec-tools](https://git.kernel.org/pub/scm/utils/kernel/kexec/kexec-tools.git)
+with `modules/crash-recorder-vmcore-dmesg.patch`. The file that patch changes,
+`util_lib/elf_info.c`, is `SPDX-License-Identifier: GPL-2.0-only`.
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.nixrescue.nixosModules.crashRecorder ];
+  nixrescue.crashRecorder = {
+    enable = true;
+    reservedMemory = "512M";
+    serialPort = "ttyS0";
+    serialSpeed = 115200;
+    # bootDevice = the device of fileSystems."/boot"
+    keep = 5;
+  };
+}
+```
+
+| Option | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `nixrescue.crashRecorder.enable` | boolean | `false` | Switch the recorder on. Off, the system is the same as without the module. |
+| `nixrescue.crashRecorder.reservedMemory` | string | none (required) | Memory reserved for the reserve kernel. |
+| `nixrescue.crashRecorder.serialPort` | string | none (required) | Serial port the messages are printed to. |
+| `nixrescue.crashRecorder.serialSpeed` | positive integer | none (required) | Its speed in baud. |
+| `nixrescue.crashRecorder.bootDevice` | string | `config.fileSystems."/boot".device` | Block device of the vfat filesystem the messages are written to. |
+| `nixrescue.crashRecorder.keep` | positive integer | none (required) | Number of texts kept there. |
+
+The reservation takes effect at the next boot. The unit `crash-recorder` then
+loads the reserve kernel and reads the UUID of that filesystem. It fails if
+the loading fails, or if no UUID can be read; in the second case the reserve
+kernel stays loaded and prints to the serial port only. The disk has to be reachable through SATA or USB
+drivers. While the reserve kernel is loaded, a panic starts it before the
+pstore back ends run, so pstore keeps nothing of that panic. Which events end
+in a panic (`panic_on_oops`, `hardlockup_panic`) stays the system's own
+setting.
 
 ## Library functions
 
@@ -613,13 +672,16 @@ file header.
 
 ## Checks
 
-`checks` is generated for `x86_64-linux` and `aarch64-linux`; the last two
-entries below exist only on `x86_64-linux`.
+`checks` is generated for `x86_64-linux` and `aarch64-linux`; `crash-recorder`,
+`crash-recorder-reader`, `release-contract` and `rescue-image-fits-slot` exist
+only on `x86_64-linux`.
 
 | Check | What it verifies |
 | --- | --- |
 | `eval-tests` | Evaluation-only tests of `modules/nixrescue.nix`: defaults, assertions, generated packages, sshd gating, GUI pointer, vault helper, and the removed `builtAt` option. |
 | `rescue-system` | Eval/build tests of `modules/rescue-system.nix` on a minimal consumer configuration: unlock units, the keyring passphrase cache, operator keys, the sshd Match block, mesh on/off, and the required-operator failure. |
+| `crash-recorder` | x86_64-linux. Eval tests of `modules/crash-recorder.nix`: switched off it leaves the system unchanged, switched on it reserves the memory, adds the unit and initrd and demands the machine's facts. |
+| `crash-recorder-reader` | x86_64-linux. Runs the patched `vmcore-dmesg` on a synthetic, then damaged, message buffer: it prints messages of the buffer and nothing else. |
 | `slot` | Eval/build tests of `lib/mkSlotRescue.nix` (the generic slot wrapper): forced keys/sshd, the headless GUI, the self-test WiFi SSID and passphrase guard, the ESP-profile import, Thunderbolt ordering, the boot diagnosis, `bundle = null`, and the required-SSID failure. |
 | `rescue-media` | Eval tests of `lib/mkRescueKernel.nix`, `lib/mkRescueIso.nix` and `lib/mkRescueNetboot.nix` over fake kernel/ZFS fixtures: kernel-minimum and ZFS-matching failures, the rendered ISO (EFI/USB bootable, volumeID, zstd-19, `copytoram`, forced timeout), and the netboot config (injected closure unit, UKI built via the injected `mkUki` stub with the netboot ramdisk). |
 | `usb-image` | Builds a USB image from a fake release with `lib/mkUsbImage.nix`: GPT partitions and GUIDs, ESP contents (`BOOTX64.EFI`, the UKI entry, loader entries including the debug entry with the release `init=` and digest), the slot bytes, and the `slotMiB = 1` size-gate refusal. |

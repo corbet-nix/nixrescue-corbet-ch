@@ -1,0 +1,425 @@
+vmcore-dmesg of kexec-tools 2.0.32 for crash-recorder.nix: print only what can be shown to be a kernel message.
+
+Project: kexec-tools, https://git.kernel.org/pub/scm/utils/kernel/kexec/kexec-tools.git
+SPDX-License-Identifier: GPL-2.0-only (util_lib/elf_info.c, the file changed here)
+
+The stock reader takes the addresses and sizes of the message buffer from the dead kernel's memory and checks none
+of them; one flipped bit makes it print other memory, which may hold keys. Here every record has to start with its
+own number, lie inside the text ring and agree with the other records in its sequence number; more than half of the
+text blocks have to agree, those that do not carry their record's number counted against them; the ring sizes have
+to agree with each other; the output is bounded; anything else prints nothing. The old buffer formats are not read.
+--- a/util_lib/elf_info.c
++++ b/util_lib/elf_info.c
+@@ -1023,70 +1023,96 @@
+ 	return (machine_pointer_bits() >> 3);
+ }
+ 
+-static void dump_record(struct prb_map *m, unsigned long id,
+-			void (*handler)(char*, unsigned int))
+-{
+-#define OUT_BUF_SIZE	4096
+-	char out_buf[OUT_BUF_SIZE];
+-	imaxdiv_t imaxdiv_usec;
+-	imaxdiv_t imaxdiv_sec;
+-	uint32_t offset = 0;
+-	unsigned short len;
+-	uint64_t state_var;
++/*
++ * Everything read from the dead kernel's memory may be damaged, and nothing but its messages may leave that
++ * memory. So a record is printed only when it agrees with itself, by the rules of the kernel's own reader
++ * (kernel/printk/printk_ringbuffer.c): its text block starts with its number, lies inside the text ring, and
++ * its sequence number stands in the same relation to its number as that of the other records. Whatever does
++ * not agree is left out without a word.
++ */
++enum rec_kind { REC_BAD, REC_FOREIGN, REC_EMPTY, REC_TEXT };
++
++struct rec {
++	uint64_t diff;		/* sequence number minus descriptor number */
+ 	uint64_t ts_nsec;
+-	uint64_t begin;
+-	uint64_t next;
+-	char *info;
+-	char *text;
+-	char *desc;
+-	int i;
++	const char *text;
++	unsigned int len;
++};
++
++static enum rec_kind check_record(struct prb_map *m, uint64_t id, struct rec *r)
++{
++	uint64_t size = m->text_data_ring_size;
++	uint64_t begin, next, start, dsize;
++	char *info, *desc;
++	unsigned int len;
+ 
+ 	desc = m->descs + ((id % m->desc_ring_count) * prb_desc_sz);
+ 	info = m->infos + ((id % m->desc_ring_count) * printk_info_sz);
+ 
+ 	/* skip non-committed record */
+-	state_var = get_ulong(desc + prb_desc_state_var_offset +
+-					atomic_long_t_counter_offset);
+-	if (!record_committed(id, state_var))
+-		return;
++	if (!record_committed(id, get_ulong(desc + prb_desc_state_var_offset +
++					    atomic_long_t_counter_offset)))
++		return REC_BAD;
++
++	r->diff = (struct_val_u64(info, printk_info_seq_offset) - id) & DESC_ID_MASK;
++	r->ts_nsec = struct_val_u64(info, printk_info_ts_nsec_offset);
++	r->text = NULL;
++	r->len = 0;
+ 
+ 	begin = get_ulong(desc + prb_desc_text_blk_lpos_offset +
+-			  prb_data_blk_lpos_begin_offset) %
+-		m->text_data_ring_size;
++			  prb_data_blk_lpos_begin_offset);
+ 	next = get_ulong(desc + prb_desc_text_blk_lpos_offset +
+-			 prb_data_blk_lpos_next_offset) %
+-	       m->text_data_ring_size;
++			 prb_data_blk_lpos_next_offset);
++
++	/* data-less text block */
++	if ((begin & 1) && (next & 1))
++		return REC_EMPTY;
++	if ((begin | next) & 7)
++		return REC_BAD;
++
++	if (begin / size == (next - 1) / size) {
++		start = begin % size;
++		dsize = next - begin;
++	} else if ((begin + size) / size == (next - 1) / size) {
++		/* wrapping block: its text is at the start of the ring */
++		start = 0;
++		dsize = next % size;
++	} else {
++		return REC_BAD;
++	}
++	if (dsize <= sizeof_ulong() || dsize > size / 2 || start > size - dsize)
++		return REC_BAD;
++	if (get_ulong(m->text_data + start) != id)
++		return REC_FOREIGN;
++
++	len = struct_val_u16(info, printk_info_text_len_offset);
++	if (len > dsize - sizeof_ulong())
++		len = dsize - sizeof_ulong();
++	r->text = m->text_data + start + sizeof_ulong();
++	r->len = len;
++	return REC_TEXT;
++}
++
++static void dump_record(const struct rec *r,
++			void (*handler)(char*, unsigned int))
++{
++#define OUT_BUF_SIZE	4096
++	char out_buf[OUT_BUF_SIZE];
++	imaxdiv_t imaxdiv_usec;
++	imaxdiv_t imaxdiv_sec;
++	uint32_t offset = 0;
++	unsigned int i;
+ 
+-	ts_nsec = struct_val_u64(info, printk_info_ts_nsec_offset);
+-	imaxdiv_sec = imaxdiv(ts_nsec, 1000000000);
++	imaxdiv_sec = imaxdiv(r->ts_nsec, 1000000000);
+ 	imaxdiv_usec = imaxdiv(imaxdiv_sec.rem, 1000);
+ 
+ 	offset += sprintf(out_buf + offset, "[%5llu.%06llu] ",
+ 		(long long unsigned int)imaxdiv_sec.quot,
+ 		(long long unsigned int)imaxdiv_usec.quot);
+ 
+-	/* skip data-less text blocks */
+-	if (begin == next)
+-		goto out;
+-
+-	len = struct_val_u16(info, printk_info_text_len_offset);
+-
+-	/* handle wrapping data block */
+-	if (begin > next)
+-		begin = 0;
+-
+-	/* skip over descriptor ID */
+-	begin += sizeof_ulong();
+-
+-	/* handle truncated messages */
+-	if (next - begin < len)
+-		len = next - begin;
+-
+-	text = m->text_data + begin;
+-
+ 	/* escape non-printable characters */
+-	for (i = 0; i < len; i++) {
+-		unsigned char c = text[i];
++	for (i = 0; i < r->len; i++) {
++		unsigned char c = r->text[i];
+ 
+ 		if (!isprint(c) && !isspace(c))
+ 			offset += sprintf(out_buf + offset, "\\x%02x", c);
+@@ -1099,110 +1125,164 @@
+ 			offset = 0;
+ 		}
+ 	}
+-out:
+ 	out_buf[offset++] = '\n';
+ 
+ 	if (offset && handler)
+ 		handler(out_buf, offset);
+ }
+ 
++static uint64_t out_left;
++
++static void (*out_handler)(char*, unsigned int);
++
++/* The whole output is bounded, whatever the records say. */
++static void bounded_handler(char *buf, unsigned int nr)
++{
++	if (nr > out_left) {
++		fprintf(stderr, "Output limit reached, stopping.\n");
++		exit(0);
++	}
++	out_left -= nr;
++	if (out_handler)
++		out_handler(buf, nr);
++}
++
++static char *read_ring(int fd, uint64_t kaddr, size_t bytes, const char *what)
++{
++	char *p = calloc(1, bytes);
++
++	if (!p || pread(fd, p, bytes, vaddr_to_offset(kaddr)) != (ssize_t)bytes) {
++		fprintf(stderr, "Failed to read %s of %zu bytes\n", what, bytes);
++		exit(65);
++	}
++	return p;
++}
++
++static void damaged(const char *what)
++{
++	fprintf(stderr, "Message buffer damaged (%s), printing nothing.\n", what);
++	exit(69);
++}
++
+ /*
+  *  Handle the lockless printk_ringbuffer.
+  */
+ static void dump_dmesg_lockless(int fd, void (*handler)(char*, unsigned int))
+ {
+ 	struct prb_map m;
+-	uint64_t head_id;
+-	uint64_t tail_id;
+-	uint64_t kaddr;
+-	uint64_t id;
+-	int ret;
++	uint64_t head_id, tail_id, kaddr, id, i, n;
++	uint64_t ref = 0, votes = 0, agree = 0, texts = 0;
++	uint32_t count_bits, size_bits;
++	char *desc;
++	struct rec r;
++
++	/* The layout comes from the dead kernel's memory too. */
++	if (machine_pointer_bits() != 64 ||
++	    printk_ringbuffer_sz < 8 || printk_ringbuffer_sz > 4096 ||
++	    prb_desc_sz < 8 || prb_desc_sz > 256 ||
++	    printk_info_sz < 8 || printk_info_sz > 1024 ||
++	    printk_ringbuffer_desc_ring_offset > 4096 ||
++	    printk_ringbuffer_text_data_ring_offset > 4096 ||
++	    prb_desc_ring_count_bits_offset > 4096 ||
++	    prb_desc_ring_descs_offset > 4096 ||
++	    prb_desc_ring_infos_offset > 4096 ||
++	    prb_desc_ring_head_id_offset > 4096 ||
++	    prb_desc_ring_tail_id_offset > 4096 ||
++	    prb_data_ring_size_bits_offset > 4096 ||
++	    prb_data_ring_data_offset > 4096 ||
++	    atomic_long_t_counter_offset > 64 ||
++	    prb_desc_state_var_offset + atomic_long_t_counter_offset > prb_desc_sz - 8 ||
++	    prb_desc_text_blk_lpos_offset > 256 ||
++	    prb_data_blk_lpos_begin_offset > 256 ||
++	    prb_data_blk_lpos_next_offset > 256 ||
++	    prb_desc_text_blk_lpos_offset + prb_data_blk_lpos_begin_offset > prb_desc_sz - 8 ||
++	    prb_desc_text_blk_lpos_offset + prb_data_blk_lpos_next_offset > prb_desc_sz - 8 ||
++	    printk_info_seq_offset > printk_info_sz - 8 ||
++	    printk_info_ts_nsec_offset > printk_info_sz - 8 ||
++	    printk_info_text_len_offset > printk_info_sz - 2)
++		damaged("layout");
+ 
+ 	/* setup printk_ringbuffer */
+ 	kaddr = read_file_pointer(fd, vaddr_to_offset(prb_vaddr));
+-	m.prb = calloc(1, printk_ringbuffer_sz);
+-	if (!m.prb) {
+-		fprintf(stderr, "Failed to malloc %zu bytes for prb: %s\n",
+-			printk_ringbuffer_sz, strerror(errno));
+-		exit(64);
+-	}
+-	ret = pread(fd, m.prb, printk_ringbuffer_sz, vaddr_to_offset(kaddr));
+-	if (ret != printk_ringbuffer_sz) {
+-		fprintf(stderr, "Failed to read prb of size %zu bytes: %s\n",
+-			printk_ringbuffer_sz, strerror(errno));
+-		exit(65);
+-	}
+-
+-	/* setup descriptor ring */
++	m.prb = read_ring(fd, kaddr, printk_ringbuffer_sz, "prb");
++	if (printk_ringbuffer_desc_ring_offset + prb_desc_ring_head_id_offset +
++		    atomic_long_t_counter_offset + 8 > printk_ringbuffer_sz ||
++	    printk_ringbuffer_desc_ring_offset + prb_desc_ring_tail_id_offset +
++		    atomic_long_t_counter_offset + 8 > printk_ringbuffer_sz ||
++	    printk_ringbuffer_desc_ring_offset + prb_desc_ring_count_bits_offset + 4 > printk_ringbuffer_sz ||
++	    printk_ringbuffer_desc_ring_offset + prb_desc_ring_descs_offset + 8 > printk_ringbuffer_sz ||
++	    printk_ringbuffer_desc_ring_offset + prb_desc_ring_infos_offset + 8 > printk_ringbuffer_sz ||
++	    printk_ringbuffer_text_data_ring_offset + prb_data_ring_size_bits_offset + 4 > printk_ringbuffer_sz ||
++	    printk_ringbuffer_text_data_ring_offset + prb_data_ring_data_offset + 8 > printk_ringbuffer_sz)
++		damaged("layout");
+ 	m.desc_ring = m.prb + printk_ringbuffer_desc_ring_offset;
+-	m.desc_ring_count = 1 << struct_val_u32(m.desc_ring,
+-					prb_desc_ring_count_bits_offset);
+-	kaddr = get_ulong(m.desc_ring + prb_desc_ring_descs_offset);
+-	m.descs = calloc(1, prb_desc_sz * m.desc_ring_count);
+-	if (!m.descs) {
+-		fprintf(stderr, "Failed to malloc %lu bytes for descs: %s\n",
+-			prb_desc_sz * m.desc_ring_count, strerror(errno));
+-		exit(64);
+-	}
+-	ret = pread(fd, m.descs, prb_desc_sz * m.desc_ring_count,
+-		    vaddr_to_offset(kaddr));
+-	if (ret != prb_desc_sz * m.desc_ring_count) {
+-		fprintf(stderr,
+-			"Failed to read descs of size %lu bytes: %s\n",
+-			prb_desc_sz * m.desc_ring_count, strerror(errno));
+-		exit(65);
+-	}
+-
+-	/* setup info ring */
+-	kaddr = get_ulong(m.prb + prb_desc_ring_infos_offset);
+-	m.infos = calloc(1, printk_info_sz * m.desc_ring_count);
+-	if (!m.infos) {
+-		fprintf(stderr, "Failed to malloc %lu bytes for infos: %s\n",
+-			printk_info_sz * m.desc_ring_count, strerror(errno));
+-		exit(64);
+-	}
+-	ret = pread(fd, m.infos, printk_info_sz * m.desc_ring_count,
+-		    vaddr_to_offset(kaddr));
+-	if (ret != printk_info_sz * m.desc_ring_count) {
+-		fprintf(stderr,
+-			"Failed to read infos of size %lu bytes: %s\n",
+-			printk_info_sz * m.desc_ring_count, strerror(errno));
+-		exit(65);
+-	}
+-
+-	/* setup text data ring */
+ 	m.text_data_ring = m.prb + printk_ringbuffer_text_data_ring_offset;
+-	m.text_data_ring_size = 1 << struct_val_u32(m.text_data_ring,
+-					prb_data_ring_size_bits_offset);
+-	kaddr = get_ulong(m.text_data_ring + prb_data_ring_data_offset);
+-	m.text_data = calloc(1, m.text_data_ring_size);
+-	if (!m.text_data) {
+-		fprintf(stderr,
+-			"Failed to malloc %lu bytes for text_data: %s\n",
+-			m.text_data_ring_size, strerror(errno));
+-		exit(64);
+-	}
+-	ret = pread(fd, m.text_data, m.text_data_ring_size,
+-		    vaddr_to_offset(kaddr));
+-	if (ret != m.text_data_ring_size) {
+-		fprintf(stderr,
+-			"Failed to read text_data of size %lu bytes: %s\n",
+-			m.text_data_ring_size, strerror(errno));
+-		exit(65);
+-	}
+ 
+-	/* ready to go */
++	/*
++	 * The two ring sizes are tied to each other (PRB_AVGBITS in
++	 * kernel/printk/printk.c), so one damaged size shows.
++	 */
++	count_bits = struct_val_u32(m.desc_ring, prb_desc_ring_count_bits_offset);
++	size_bits = struct_val_u32(m.text_data_ring, prb_data_ring_size_bits_offset);
++	if (count_bits < 7 || count_bits > 20 || size_bits != count_bits + 5)
++		damaged("ring sizes");
++	m.desc_ring_count = 1UL << count_bits;
++	m.text_data_ring_size = 1UL << size_bits;
++
++	m.descs = read_ring(fd, get_ulong(m.desc_ring + prb_desc_ring_descs_offset),
++			    prb_desc_sz * m.desc_ring_count, "descs");
++	m.infos = read_ring(fd, get_ulong(m.desc_ring + prb_desc_ring_infos_offset),
++			    printk_info_sz * m.desc_ring_count, "infos");
++	m.text_data = read_ring(fd, get_ulong(m.text_data_ring + prb_data_ring_data_offset),
++				m.text_data_ring_size, "text_data");
+ 
+ 	tail_id = get_ulong(m.desc_ring + prb_desc_ring_tail_id_offset +
+-						atomic_long_t_counter_offset);
++			    atomic_long_t_counter_offset) & DESC_ID_MASK;
+ 	head_id = get_ulong(m.desc_ring + prb_desc_ring_head_id_offset +
+-						atomic_long_t_counter_offset);
++			    atomic_long_t_counter_offset) & DESC_ID_MASK;
+ 
+-	for (id = tail_id; id != head_id; id = id_inc(id))
+-		dump_record(&m, id, handler);
++	/* At most one round of the ring, also when one of the two ends is damaged. */
++	n = (head_id - tail_id) & DESC_ID_MASK;
++	if (n >= m.desc_ring_count) {
++		n = m.desc_ring_count - 1;
++		desc = m.descs + ((tail_id % m.desc_ring_count) * prb_desc_sz);
++		if ((get_ulong(desc + prb_desc_state_var_offset +
++			       atomic_long_t_counter_offset) & DESC_ID_MASK) != tail_id)
++			tail_id = (head_id - n) & DESC_ID_MASK;
++	}
+ 
+-	/* dump head record */
+-	dump_record(&m, id, handler);
++	/*
++	 * Which difference between sequence number and descriptor number do the
++	 * records with a good text block share? It is a multiple of the ring size,
++	 * and most of them must have it: a table of records that is not the
++	 * table has no such value.
++	 */
++	for (i = 0, id = tail_id; i <= n; i++, id = id_inc(id)) {
++		enum rec_kind kind = check_record(&m, id, &r);
++
++		/* a text block that is not this record's counts against the ring */
++		if (kind == REC_TEXT || kind == REC_FOREIGN)
++			texts++;
++		if (kind != REC_TEXT)
++			continue;
++		if (!votes)
++			ref = r.diff;
++		if (r.diff == ref)
++			votes++;
++		else
++			votes--;
++	}
++	for (i = 0, id = tail_id; i <= n; i++, id = id_inc(id))
++		if (check_record(&m, id, &r) == REC_TEXT && r.diff == ref)
++			agree++;
++	if (agree < 2 || agree * 2 <= texts || ref % m.desc_ring_count)
++		damaged("record table");
++
++	out_handler = handler;
++	out_left = 2 * (uint64_t)m.text_data_ring_size;
++	for (i = 0, id = tail_id; i <= n; i++, id = id_inc(id))
++		if (check_record(&m, id, &r) >= REC_EMPTY && r.diff == ref)
++			dump_record(&r, bounded_handler);
+ 
+ 	free(m.text_data);
+ 	free(m.infos);
+@@ -1212,12 +1292,16 @@
+ 
+ void dump_dmesg(int fd, void (*handler)(char*, unsigned int))
+ {
+-	if (prb_vaddr)
+-		dump_dmesg_lockless(fd, handler);
+-	else if (log_first_idx_vaddr)
+-		dump_dmesg_structured(fd, handler);
+-	else
+-		dump_dmesg_legacy(fd, handler);
++	/*
++	 * Only the lockless buffer (kernel 5.10 and later). The older formats are
++	 * not read: their readers check nothing, and a damaged VMCOREINFO must
++	 * not lead there.
++	 */
++	if (!prb_vaddr) {
++		fprintf(stderr, "No prb symbol, printing nothing.\n");
++		exit(60);
++	}
++	dump_dmesg_lockless(fd, handler);
+ }
+ 
+ int read_elf(int fd)
