@@ -38,7 +38,11 @@ let
 
   reader = import ../lib/crashRecorderReader.nix pkgs;
 
-  initrd = pkgs.makeInitrdNG {
+  # Newer nixpkgs have an argument `symlinks` here, which callPackage would fill with the package of that name;
+  # older ones refuse an argument they do not have.
+  initrdArgs = lib.functionArgs (import (pkgs.path + "/pkgs/build-support/kernel/make-initrd-ng.nix"));
+
+  initrd = pkgs.makeInitrdNG (lib.optionalAttrs (initrdArgs ? symlinks) { symlinks = { }; } // {
     name = "crash-recorder-initrd";
     compressor = "zstd";
     contents = [
@@ -48,7 +52,7 @@ let
       { source = "${pkgs.kmod}/bin/kmod"; target = "/bin/modprobe"; }
       { source = "${modules}/lib/modules"; target = "/lib/modules"; }
     ];
-  };
+  });
 
   # The reserve kernel treats the devices' address translation as the running system does: they are still set up
   # the way that system left them.
