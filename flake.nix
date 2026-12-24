@@ -94,6 +94,58 @@
       # not a measurement taken off any real medium. A real consumer sizes its own slot to its own
       # medium and passes that value to the same check.
       exampleSlotSizeMiB = 1024;
+
+      # Tests that start a machine: on demand only, so neither `nix flake check` nor a CI job builds them.
+      machineTests = [
+        "rescue-vm-test"
+        "rescue-uefi-boot-vm-test"
+        "selftest-vm-test"
+        "selftest-arm-test"
+        "selftest-wifi-seal"
+        "reconciler-vm-test"
+      ];
+
+      allChecks = forAllSystems (system:
+        import ./checks {
+          pkgs = pkgsFor system;
+          inherit lib nixpkgs system;
+          nixrescueModule = self.nixosModules.nixrescue;
+          rescueSystemModule = self.nixosModules.rescueSystem;
+          mkSlotRescue = self.lib.mkSlotRescue;
+          mkUsbImage = self.lib.mkUsbImage;
+          mkRescueKernel = self.lib.mkRescueKernel;
+          mkRescueIso = self.lib.mkRescueIso;
+          mkRescueNetboot = self.lib.mkRescueNetboot;
+          mkVmGate = self.lib.mkVmGate;
+          nixfsFlake = nixfs;
+          nixfsModule = nixfs.nixosModules.default;
+          mkUki = nixboot.lib.mkUki;
+          nixtestLib = nixtest.lib;
+          overlayStoreModule = self.nixosModules.overlayStore;
+          selftestModule = self.nixosModules.selftest;
+          crashRecorderModule = self.nixosModules.crashRecorder;
+          mkReconciler = self.lib.mkReconciler;
+          # Only meaningful on rescueSystem -- see checks/default.nix's own handling of null.
+          rescueRelease =
+            if system == rescueSystem
+            then
+              let
+                toplevel = self.nixosConfigurations.rescue.config.system.build.toplevel;
+              in
+              self.lib.mkRelease {
+                pkgs = pkgsFor system;
+                inherit toplevel;
+                selfTest = true;
+                mkUki = { kernelParamFile, ... }: nixboot.lib.mkUki {
+                  pkgs = pkgsFor system;
+                  name = "nixrescue-example";
+                  inherit toplevel;
+                  kernelParamFiles = [ kernelParamFile ];
+                };
+              }
+            else null;
+          slotSizeMiB = exampleSlotSizeMiB;
+        });
     in
     {
       # The rescue's own option surface. Import this into a
@@ -200,47 +252,12 @@
         };
       };
 
-      checks = forAllSystems (system:
-        import ./checks {
-          pkgs = pkgsFor system;
-          inherit lib nixpkgs system;
-          nixrescueModule = self.nixosModules.nixrescue;
-          rescueSystemModule = self.nixosModules.rescueSystem;
-          mkSlotRescue = self.lib.mkSlotRescue;
-          mkUsbImage = self.lib.mkUsbImage;
-          mkRescueKernel = self.lib.mkRescueKernel;
-          mkRescueIso = self.lib.mkRescueIso;
-          mkRescueNetboot = self.lib.mkRescueNetboot;
-          mkVmGate = self.lib.mkVmGate;
-          nixfsFlake = nixfs;
-          nixfsModule = nixfs.nixosModules.default;
-          mkUki = nixboot.lib.mkUki;
-          nixtestLib = nixtest.lib;
-          overlayStoreModule = self.nixosModules.overlayStore;
-          selftestModule = self.nixosModules.selftest;
-          crashRecorderModule = self.nixosModules.crashRecorder;
-          mkReconciler = self.lib.mkReconciler;
-          # Only meaningful on rescueSystem -- see checks/default.nix's own handling of null.
-          rescueRelease =
-            if system == rescueSystem
-            then
-              let
-                toplevel = self.nixosConfigurations.rescue.config.system.build.toplevel;
-              in
-              self.lib.mkRelease {
-                pkgs = pkgsFor system;
-                inherit toplevel;
-                selfTest = true;
-                mkUki = { kernelParamFile, ... }: nixboot.lib.mkUki {
-                  pkgs = pkgsFor system;
-                  name = "nixrescue-example";
-                  inherit toplevel;
-                  kernelParamFiles = [ kernelParamFile ];
-                };
-              }
-            else null;
-          slotSizeMiB = exampleSlotSizeMiB;
-        });
+      checks = nixpkgs.lib.mapAttrs (_: c: removeAttrs c machineTests) allChecks;
+
+      # The tests that start a machine, whole. By hand: nix build .#lib.checkSets.on-demand.x86_64-linux.<name>
+      lib.checkSets.on-demand = nixpkgs.lib.mapAttrs (
+        _: c: nixpkgs.lib.getAttrs (builtins.filter (n: c ? ${n}) machineTests) c
+      ) allChecks;
 
       formatter = forAllSystems (system: (pkgsFor system).nixpkgs-fmt);
     };

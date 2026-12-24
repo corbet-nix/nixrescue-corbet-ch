@@ -703,6 +703,12 @@ only on `x86_64-linux`.
 Run the checks with `nix flake check` (checks the current system's outputs) or
 `nix build .#checks.<system>.<check>` for one check.
 
+`rescue-vm-test`, `rescue-uefi-boot-vm-test`, `selftest-vm-test`, `selftest-arm-test`,
+`selftest-wifi-seal` and `reconciler-vm-test` start virtual machines and are not in
+`checks`: they are in `lib.checkSets.on-demand.<system>`, which neither `nix flake check`
+nor a CI job builds, so what only they prove is not checked by a push. By hand:
+`nix build .#lib.checkSets.on-demand.x86_64-linux.rescue-vm-test`.
+
 CI is driven by a shared `ccid` runner. `.ci/ccid.toml` declares `native`,
 `eval`, `list`, and `all-systems`; the `verify` job in `.ci/jobs.json` selects
 `native` and `list`, and runs `bash .ci/run-cached.sh`. That script accepts
