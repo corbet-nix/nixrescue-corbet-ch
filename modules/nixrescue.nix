@@ -111,8 +111,9 @@ in
         default = true;
         description = ''
           Require the per-device nixboot-initrd-hostkey encrypted credential as sshd's only host
-          key. A missing credential or TPM/PCR mismatch leaves sshd down and the console usable;
-          no ephemeral or plaintext fallback is generated. Disable only in an isolated test.
+          key. A missing credential, one that was never sealed, or a TPM/PCR mismatch leaves sshd
+          down and the console usable; no ephemeral or plaintext fallback is generated. Disable
+          only in an isolated test.
         '';
       };
 
@@ -193,6 +194,11 @@ in
 
     systemd.services.sshd.serviceConfig = lib.mkIf (cfg.ssh.enable && cfg.ssh.tpm2Credential) {
       LoadCredentialEncrypted = [ cfg.ssh.credentialName ];
+      # Where the firmware reports no TPM, or Secure Boot is off, systemd also opens a credential that was never sealed
+      # (its null key). Everyone who held the boot medium can read that private key, or can have put it there. It is
+      # refused and ends like a missing one: sshd fails, the console stays. Written to /dev/null, never to stdout: that
+      # is the journal. sshd has no mount namespace of its own, which would hide @encrypted.
+      ExecStartPre = "${config.systemd.package}/bin/systemd-creds --refuse-null --name=${cfg.ssh.credentialName} decrypt /run/credentials/@encrypted/${cfg.ssh.credentialName} /dev/null";
       # nixpkgs defaults sshd to Restart=always. That would turn a missing/unsealable TPM
       # credential into a permanent restart loop; strict gating means one hard failure instead.
       Restart = lib.mkForce "no";
@@ -314,6 +320,11 @@ in
       {
         assertion = !cfg.ssh.enable || cfg.authorizedKeys != [ ];
         message = "nixrescue.ssh.enable requires at least one operator public key in nixrescue.authorizedKeys.";
+      }
+      {
+        # An older systemd-creds does not know the option: sshd would never start.
+        assertion = !(cfg.ssh.enable && cfg.ssh.tpm2Credential) || lib.versionAtLeast (lib.getVersion config.systemd.package) "259";
+        message = "nixrescue.ssh.tpm2Credential needs systemd 259 or newer: only from there on can systemd-creds refuse a host key that was never sealed (--refuse-null).";
       }
       {
         assertion = cfg.vault.device == null || lib.hasPrefix "/dev/" cfg.vault.device;

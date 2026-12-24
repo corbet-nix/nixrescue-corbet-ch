@@ -158,7 +158,7 @@ historyKeep = 1;
 | `nixrescue.gui.package` | null or package | `null` | Package whose entrypoint raises a graphical session on demand; `null` means headless-only. |
 | `nixrescue.authorizedKeys` | list of string | `[]` | Operator public keys installed for root; empty means console-only. |
 | `nixrescue.ssh.enable` | boolean | `false` | Enable rescue sshd. Requires at least one entry in `authorizedKeys`. |
-| `nixrescue.ssh.tpm2Credential` | boolean | `true` | Require the per-device TPM-sealed host key credential as sshd's only host key. |
+| `nixrescue.ssh.tpm2Credential` | boolean | `true` | Require the per-device TPM-sealed host key credential as sshd's only host key. One that was never sealed is refused. Needs systemd 259 or newer. |
 | `nixrescue.ssh.credentialName` | string matching `[A-Za-z0-9_.-]+` | `"nixboot-initrd-hostkey"` | Credential name shared with systemd-stub on the ESP and the nixboot seal service. |
 | `nixrescue.vault.device` | null or string | `null` | Block device to open as the vault; must be an absolute `/dev/` path; `null` means no vault. |
 | `nixrescue.vault.unlockTimeoutSec` | positive integer | `120` | Seconds to wait for the vault passphrase before continuing as a local-only rescue. |
@@ -679,6 +679,7 @@ only on `x86_64-linux`.
 | Check | What it verifies |
 | --- | --- |
 | `eval-tests` | Evaluation-only tests of `modules/nixrescue.nix`: defaults, assertions, generated packages, sshd gating, GUI pointer, vault helper, and the removed `builtAt` option. |
+| `ssh-credential` | The command that guards the rescue's sshd, with the real `systemd-creds` and a software TPM: a sealed host key passes, one that was never sealed and a missing one do not. |
 | `rescue-system` | Eval/build tests of `modules/rescue-system.nix` on a minimal consumer configuration: unlock units, the keyring passphrase cache, operator keys, the sshd Match block, mesh on/off, and the required-operator failure. |
 | `crash-recorder` | x86_64-linux. Eval tests of `modules/crash-recorder.nix`: switched off it leaves the system unchanged, switched on it reserves the memory, adds the unit and initrd and demands the machine's facts. |
 | `crash-recorder-reader` | x86_64-linux. Runs the patched `vmcore-dmesg` on a synthetic, then damaged, message buffer: it prints messages of the buffer and nothing else. |

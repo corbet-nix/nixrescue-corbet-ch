@@ -42,6 +42,11 @@
     inherit pkgs nixpkgs nixrescueModule;
   };
 
+  # The rescue's sshd refuses a host key that was never sealed (real systemd-creds, software TPM, no VM).
+  ssh-credential = import ./ssh-credential.nix {
+    inherit pkgs nixpkgs nixrescueModule;
+  };
+
   rescue-system = import ./rescue-system.nix {
     inherit pkgs nixpkgs rescueSystemModule;
   };
