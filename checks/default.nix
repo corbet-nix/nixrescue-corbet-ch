@@ -1,7 +1,7 @@
 # checks/default.nix
 #
 # Wires this project's test files into `nix flake check`. The ones that start a machine are
-# moved by flake.nix to `lib.checkSets.on-demand` and run by hand only:
+# left out of `checks` by flake.nix (named in `lib.checkSets.on-demand`) and run by hand only:
 #   eval-tests.nix          -- rendering-only, no VM, no build beyond the
 #                               cheap derivations the module produces.
 #   rescue-vm-test.nix      -- a `pkgs.testers.nixosTest` that boots the
